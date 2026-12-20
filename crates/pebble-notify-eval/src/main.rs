@@ -1,20 +1,7 @@
-//! Evaluate Pebble's smart notifications on the synthetic sets in
-//! `crates/pebble-notify/eval/`.
-//!
-//! ```text
-//! cargo run -p pebble-notify-eval                  # the shipped rules
-//! cargo run -p pebble-notify-eval -- --model       # rules + your model
-//! cargo run -p pebble-notify-eval -- --model --out eval-report.md
-//! cargo run -p pebble-notify-eval -- --model --thinking   # thinking left on
-//! ```
-//!
-//! With `--model`, the model comes from the environment (never printed):
-//! `PEBBLE_EVAL_ENDPOINT` (an OpenAI-compatible base URL),
-//! `PEBBLE_EVAL_MODEL` and `PEBBLE_EVAL_API_KEY` (optional for local
-//! servers). Prompts, parsing and the final decision are the app's own
-//! (`pebble_notify::triage_model`, `apply_model_verdict`), so the numbers
-//! describe what ships. Requests turn the model's thinking off
-//! (`reasoning_effort: "none"`), as the app does for triage.
+//! Evaluates Pebble's smart notifications on the synthetic sets in
+//! `crates/pebble-notify/eval/`. Prompts, parsing and the final decision are
+//! the app's own (`pebble_notify::triage_model`, `apply_model_verdict`), so
+//! the numbers describe what ships. Options: `--help`.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
