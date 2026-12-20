@@ -18,12 +18,10 @@
 //! - an answer that comes back after the stale sweep settled the message
 //!   changes nothing and never notifies.
 
-use std::time::Duration;
-
 use pebble_core::{now_timestamp, Message};
 use pebble_notify::triage_model::{
     parse_response, received_label, redact_codes, system_prompt, usable_model_deadline,
-    user_prompt, Correction, TriageAnswer, TriageItem, MAX_BATCH, MIN_CONFIDENCE,
+    user_prompt, Correction, TriageAnswer, TriageItem, MAX_BATCH, MIN_CONFIDENCE, MODEL_TIMEOUT,
 };
 use pebble_notify::{apply_model_verdict, Decision, Reason, Tier};
 use pebble_store::Store;
@@ -36,8 +34,6 @@ use crate::events;
 use crate::smart_notify::{local_minute_of_day, tier_code, NotifyPrefsRecord, Triaged};
 use crate::state::AppState;
 
-/// How long a batch may wait for the model.
-const MODEL_TIMEOUT: Duration = Duration::from_secs(8);
 /// Model decisions per day; beyond it the rules decide until midnight.
 const DAILY_LIMIT: u32 = 300;
 /// Corrections included as examples.

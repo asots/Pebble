@@ -7,6 +7,7 @@
 //! decision stands.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use chrono::{NaiveDateTime, Timelike};
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,8 @@ pub const WHY_CHARS: usize = 40;
 pub const MIN_CONFIDENCE: f32 = 0.6;
 /// More candidates than this in one batch skip the model (a catch-up sync).
 pub const MAX_BATCH: usize = 20;
+/// How long the app waits for one batch before the rule decision stands.
+pub const MODEL_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// What the model sees about one message (minimal by design).
 #[derive(Debug, Clone, Default, Serialize)]

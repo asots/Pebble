@@ -1,15 +1,37 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import {
+  buildRsEnvKeys,
+  dotenvKeys,
+  engineMinimum,
+  readmeEnvTableKeys,
+  readmeMajors,
+  readmeNodeVersions,
+  readmeTreeChildren,
+  semverMajor,
+  workflowPnpmVersions,
+} from "./repoFacts";
 
 const root = process.cwd();
+const read = (path: string) => readFileSync(join(root, path), "utf8");
 const readmes = ["README.md", "README.zh-CN.md"];
-const scripts = Object.keys(
-  (JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { scripts: Record<string, string> }).scripts,
-);
-const crates = readdirSync(join(root, "crates"), { withFileTypes: true })
-  .filter((entry) => entry.isDirectory())
-  .map((entry) => entry.name);
+const pkg = JSON.parse(read("package.json")) as {
+  scripts: Record<string, string>;
+  engines?: { node?: string };
+  dependencies: Record<string, string>;
+  devDependencies: Record<string, string>;
+};
+const scripts = Object.keys(pkg.scripts);
+const directories = (path: string) =>
+  readdirSync(join(root, path), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name);
+const crates = directories("crates");
+const sorted = (items: string[]) => [...items].sort();
+
+/** Name in the README's tech stack → the package whose major it states. */
+const STACK: Record<string, string> = { Tauri: "@tauri-apps/api", React: "react", "Tailwind CSS": "tailwindcss" };
 
 function documentedScripts(readme: string) {
   return [...new Set([...readme.matchAll(/`pnpm ([a-z0-9:_-]+)`|^pnpm ([a-z0-9:_-]+)\r?$/gm)].map(
@@ -46,4 +68,39 @@ describe.each(readmes)("%s stays in sync with the repository", (name) => {
       expect(missingScripts(documentedScripts(readme), scripts.filter((key) => key !== script))).toEqual([script]);
     },
   );
+
+  it("states engines.node as its Node prerequisite", () => {
+    const min = engineMinimum(pkg.engines?.node ?? "");
+    const stated = readmeNodeVersions(readme);
+    expect(stated.length).toBeGreaterThan(0);
+    expect(stated).toEqual(stated.map(() => min));
+  });
+
+  it("states the pnpm major the workflows pin", () => {
+    const pinned = readdirSync(join(root, ".github/workflows")).flatMap((file) =>
+      workflowPnpmVersions(read(`.github/workflows/${file}`)).map((pin) => pin.split(".")[0]),
+    );
+    expect(pinned.length).toBeGreaterThan(0);
+    expect(/^- pnpm (\d+)\b/m.exec(readme)?.[1]).toBe(pinned[0]);
+  });
+
+  it("documents exactly the OAuth variables build.rs embeds and .env.example shows", () => {
+    const embedded = sorted(buildRsEnvKeys(read("src-tauri/build.rs")));
+    expect(embedded.length).toBeGreaterThan(0);
+    expect(sorted(dotenvKeys(read(".env.example")))).toEqual(embedded);
+    expect(sorted(readmeEnvTableKeys(readme))).toEqual(embedded);
+  });
+
+  it.each(Object.entries(STACK))("states the %s major from package.json (%s)", (label, dependency) => {
+    const range = pkg.dependencies[dependency] ?? pkg.devDependencies[dependency];
+    const major = semverMajor(range ?? "");
+    expect(major).not.toBeNull();
+    const stated = readmeMajors(readme, label);
+    expect(stated.length).toBeGreaterThan(0);
+    expect(stated).toEqual(stated.map(() => major));
+  });
+
+  it("lists exactly the src/ directories in the project structure", () => {
+    expect(sorted(readmeTreeChildren(readme, "src"))).toEqual(sorted(directories("src")));
+  });
 });

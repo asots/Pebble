@@ -29,13 +29,30 @@ use pebble_notify::eval::{
 use pebble_notify::triage_model::{
     parse_response, prepare_body, received_label, redact_codes, system_prompt,
     usable_model_deadline, user_prompt, TriageAnswer, TriageItem, MAX_BATCH, MIN_CONFIDENCE,
+    MODEL_TIMEOUT,
 };
 use pebble_notify::{apply_model_verdict, is_automated, Decision, Reason, Tier};
 use serde_json::{json, Value};
 
-/// The app waits this long for the model before using the rules.
-const SHIPPED_TIMEOUT: Duration = Duration::from_secs(8);
+/// Messages per model request unless `--batch` says otherwise.
+const DEFAULT_BATCH: usize = 10;
+/// Per-request timeout unless `--timeout` says otherwise. Longer than the
+/// app's [`MODEL_TIMEOUT`] so slow answers are still scored ("Rules + model").
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Every option `parse_args` accepts; `help()` must describe each one.
+const FLAGS: &[&str] = &[
+    "--model",
+    "--out",
+    "--batch",
+    "--timeout",
+    "--bulk",
+    "--thinking",
+    "--body",
+    "--help",
+];
+
+#[derive(Debug, Clone, PartialEq)]
 struct Options {
     model: bool,
     out: Option<String>,
@@ -48,55 +65,102 @@ struct Options {
     thinking: bool,
 }
 
-fn options() -> Options {
-    let mut options = Options {
-        model: false,
-        out: None,
-        batch: 10,
-        timeout: Duration::from_secs(60),
-        bulk: false,
-        body: None,
-        thinking: false,
-    };
-    let mut args = std::env::args().skip(1);
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            model: false,
+            out: None,
+            batch: DEFAULT_BATCH,
+            timeout: DEFAULT_TIMEOUT,
+            bulk: false,
+            body: None,
+            thinking: false,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Command {
+    Run(Options),
+    Help,
+}
+
+fn help() -> String {
+    format!(
+        "Usage: pebble-notify-eval [OPTIONS]
+
+Scores Pebble's smart notifications on the synthetic sets in
+crates/pebble-notify/eval/ and prints a Markdown report. Without --model
+only the shipped rules run (that report is report-rules.md).
+
+Options:
+  --model         Also ask a model, with the app's prompt, parsing and decision.
+                  Needs PEBBLE_EVAL_ENDPOINT (OpenAI-compatible base URL) and
+                  PEBBLE_EVAL_MODEL; PEBBLE_EVAL_API_KEY is optional. The key is
+                  only sent as a bearer token; the model name is in the report.
+  --out FILE      Write the report to FILE instead of stdout.
+  --batch N       Messages per model request (default {DEFAULT_BATCH}). Batches over
+                  the app's limit of {MAX_BATCH} count as rules in the as-shipped rows.
+  --timeout SECS  Per-request timeout (default {timeout}). As-shipped rows still
+                  use the rules for answers slower than the app's {limit} s.
+  --bulk          Also send newsletters and automated mail to the model, as with
+                  \"Also check newsletters\" (off by default, like the app).
+  --thinking      Leave the model's thinking on (the app and this tool send
+                  reasoning_effort: \"none\" by default).
+  --body JSON     Extra request fields, as a JSON object.
+  --help          Show this help.
+
+Exits with 1 when --model is given and no model request succeeds.",
+        timeout = DEFAULT_TIMEOUT.as_secs(),
+        limit = MODEL_TIMEOUT.as_secs(),
+    )
+}
+
+fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String> {
+    let mut options = Options::default();
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
+        let arg = if arg == "-h" {
+            "--help".to_string()
+        } else {
+            arg
+        };
+        if !FLAGS.contains(&arg.as_str()) {
+            return Err(format!("unknown option {arg}"));
+        }
+        let mut value = |what: &str| match args.next() {
+            Some(v) if !v.starts_with("--") => Ok(v),
+            _ => Err(format!("{arg} takes {what}")),
+        };
         match arg.as_str() {
             "--model" => options.model = true,
-            "--out" => options.out = args.next(),
+            "--out" => options.out = Some(value("a FILE")?),
             "--batch" => {
-                options.batch = args
-                    .next()
-                    .and_then(|v| v.parse().ok())
+                options.batch = value("a number of messages")?
+                    .parse()
+                    .ok()
                     .filter(|n: &usize| *n > 0)
-                    .unwrap_or(10)
+                    .ok_or("--batch takes a whole number of messages, at least 1")?
             }
             "--timeout" => {
-                options.timeout =
-                    Duration::from_secs(args.next().and_then(|v| v.parse().ok()).unwrap_or(60))
+                options.timeout = value("a number of seconds")?
+                    .parse()
+                    .ok()
+                    .filter(|n: &u64| *n > 0)
+                    .map(Duration::from_secs)
+                    .ok_or("--timeout takes a whole number of seconds, at least 1")?
             }
             "--bulk" => options.bulk = true,
             "--thinking" => options.thinking = true,
-            "--body" => match args.next().map(|v| serde_json::from_str::<Value>(&v)) {
-                Some(Ok(Value::Object(map))) => options.body = Some(Value::Object(map)),
-                _ => {
-                    eprintln!("--body takes a JSON object");
-                    std::process::exit(2);
-                }
+            "--body" => match serde_json::from_str::<Value>(&value("a JSON object")?) {
+                Ok(Value::Object(map)) => options.body = Some(Value::Object(map)),
+                _ => return Err("--body takes a JSON object".into()),
             },
-            "-h" | "--help" => {
-                println!(
-                    "pebble-notify-eval [--model] [--out FILE] [--batch N] [--timeout SECS] [--bulk] [--thinking] [--body JSON]\n\
-                     --model uses PEBBLE_EVAL_ENDPOINT, PEBBLE_EVAL_MODEL, PEBBLE_EVAL_API_KEY"
-                );
-                std::process::exit(0);
-            }
-            other => {
-                eprintln!("Unknown option {other} (see --help)");
-                std::process::exit(2);
-            }
+            "--help" => return Ok(Command::Help),
+            other => unreachable!("{other} is in FLAGS but not handled"),
         }
     }
-    options
+    Ok(Command::Run(options))
 }
 
 // ------------------------------------------------------------------ model
@@ -392,13 +456,17 @@ fn snippet(text: &str) -> String {
 
 #[tokio::main]
 async fn main() {
-    let opts = options();
-    let cases = bundled_notify_cases();
-    let deadline_set = bundled_deadline_set();
-    let awaiting = bundled_awaiting_cases();
-    let received = deadline_set.received_at();
-    let now_local = received.format("%Y-%m-%d %H:%M (%A)").to_string();
-
+    let opts = match parse_args(std::env::args().skip(1)) {
+        Ok(Command::Run(opts)) => opts,
+        Ok(Command::Help) => {
+            println!("{}", help());
+            return;
+        }
+        Err(e) => {
+            eprintln!("{e} (see --help)");
+            std::process::exit(2);
+        }
+    };
     let model = if opts.model {
         match Model::from_env(opts.timeout, opts.body.clone(), opts.thinking) {
             Ok(model) => Some(model),
@@ -410,6 +478,38 @@ async fn main() {
     } else {
         None
     };
+
+    let report = report(&opts, model.as_ref()).await;
+    match &opts.out {
+        Some(path) => match std::fs::write(path, &report.text) {
+            Ok(()) => eprintln!("Report written to {path}"),
+            Err(e) => {
+                eprintln!("Couldn't write {path}: {e}");
+                print!("{}", report.text);
+            }
+        },
+        None => print!("{}", report.text),
+    }
+    if report.all_failed {
+        eprintln!("No model request succeeded; see the errors in the report.");
+        std::process::exit(1);
+    }
+}
+
+struct Report {
+    text: String,
+    /// A model was given and none of its requests succeeded.
+    all_failed: bool,
+}
+
+/// The Markdown report; `model` is `None` for the rules-only run.
+async fn report(opts: &Options, model: Option<&Model>) -> Report {
+    let cases = bundled_notify_cases();
+    let deadline_set = bundled_deadline_set();
+    let awaiting = bundled_awaiting_cases();
+    let received = deadline_set.received_at();
+    let now_local = received.format("%Y-%m-%d %H:%M (%A)").to_string();
+    let limit = MODEL_TIMEOUT.as_secs();
 
     let mut out = String::new();
     let _ = writeln!(out, "# Smart notification evaluation\n");
@@ -471,7 +571,7 @@ async fn main() {
             // The app answers only batches of at most MAX_BATCH that come
             // back within its time limit.
             let in_time =
-                opts.batch <= MAX_BATCH && run.latency[k].is_some_and(|l| l <= SHIPPED_TIMEOUT);
+                opts.batch <= MAX_BATCH && run.latency[k].is_some_and(|l| l <= MODEL_TIMEOUT);
             shipped[i] = settle(&rule_decisions[i], answer.filter(|_| in_time), opts.bulk).tier;
             if let Some(a) = answer {
                 model_notes.insert(
@@ -500,6 +600,7 @@ async fn main() {
         cases.len(),
         if opts.bulk { ", including newsletters and automated mail (--bulk: \"Also check newsletters\" on, off by default in the app)" } else { " (app defaults: newsletters and automated mail stay with the rules)" }
     );
+    let shipped_label = format!("Rules + model, {limit} s limit (as shipped)");
     let mut rows: Vec<(&str, TriageScore)> =
         vec![("Rules only (shipped default)", rules_score.clone())];
     let mut by_cat_model: Option<std::collections::BTreeMap<String, TriageScore>> = None;
@@ -507,7 +608,7 @@ async fn main() {
         let (s_un, by_cat) = score_triage(&cases, unconstrained);
         let (s_sh, _) = score_triage(&cases, shipped);
         rows.push(("Rules + model", s_un));
-        rows.push(("Rules + model, 8 s limit (as shipped)", s_sh));
+        rows.push((shipped_label.as_str(), s_sh));
         by_cat_model = Some(by_cat);
     }
     let refs: Vec<(&str, &TriageScore)> = rows.iter().map(|(n, s)| (*n, s)).collect();
@@ -725,11 +826,11 @@ async fn main() {
                 .map(|d| format!("{:.1}s", d.as_secs_f64()))
                 .unwrap_or_else(|| "—".into())
         };
-        let over = sorted.iter().filter(|d| **d > SHIPPED_TIMEOUT).count();
+        let over = sorted.iter().filter(|d| **d > MODEL_TIMEOUT).count();
         let _ = writeln!(out, "\n## Model latency and errors\n");
         let _ = writeln!(
             out,
-            "{} requests: median {}, p90 {}, slowest {}; {} over the app's 8 s limit (those batches use the rules in the app).\n",
+            "{} requests: median {}, p90 {}, slowest {}; {} over the app's {limit} s limit (those batches use the rules in the app).\n",
             sorted.len(),
             at(0.5),
             at(0.9),
@@ -747,20 +848,9 @@ async fn main() {
             "\n> **No model request succeeded**, so the model rows equal the rules. Check the endpoint, model and key; the errors are listed above.\n"
         );
     }
-
-    match &opts.out {
-        Some(path) => match std::fs::write(path, &out) {
-            Ok(()) => eprintln!("Report written to {path}"),
-            Err(e) => {
-                eprintln!("Couldn't write {path}: {e}");
-                print!("{out}");
-            }
-        },
-        None => print!("{out}"),
-    }
-    if all_failed {
-        eprintln!("No model request succeeded; see the errors in the report.");
-        std::process::exit(1);
+    Report {
+        text: out,
+        all_failed,
     }
 }
 
@@ -776,5 +866,138 @@ fn deadline_item(case: &DeadlineCase, received: NaiveDateTime) -> TriageItem {
         automated: false,
         received: received_label(received),
         body: Some(prepare_body(&case.body)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Command, String> {
+        parse_args(args.iter().map(|a| a.to_string()))
+    }
+
+    fn run(args: &[&str]) -> Options {
+        match parse(args) {
+            Ok(Command::Run(options)) => options,
+            other => panic!("{args:?} gave {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_arguments_is_the_rules_only_run() {
+        assert_eq!(run(&[]), Options::default());
+        assert_eq!(Options::default().batch, DEFAULT_BATCH);
+        assert_eq!(Options::default().timeout, DEFAULT_TIMEOUT);
+    }
+
+    #[test]
+    fn every_listed_flag_is_parsed_and_described_in_help() {
+        let help = help();
+        for flag in FLAGS {
+            let args: &[&str] = match *flag {
+                "--out" => &["--out", "r.md"],
+                "--batch" => &["--batch", "5"],
+                "--timeout" => &["--timeout", "30"],
+                "--body" => &["--body", "{}"],
+                _ => &[flag],
+            };
+            assert!(parse(args).is_ok(), "{flag} is listed but rejected");
+            assert!(help.contains(flag), "--help does not describe {flag}");
+        }
+    }
+
+    #[test]
+    fn help_shows_the_defaults_and_app_limits_from_the_constants() {
+        let help = help();
+        assert!(help.contains(&format!("default {DEFAULT_BATCH})")));
+        assert!(help.contains(&format!("default {})", DEFAULT_TIMEOUT.as_secs())));
+        assert!(help.contains(&format!("limit of {MAX_BATCH}")));
+        assert!(help.contains(&format!("{} s", MODEL_TIMEOUT.as_secs())));
+        for var in [
+            "PEBBLE_EVAL_ENDPOINT",
+            "PEBBLE_EVAL_MODEL",
+            "PEBBLE_EVAL_API_KEY",
+        ] {
+            assert!(help.contains(var), "--help does not name {var}");
+        }
+    }
+
+    #[test]
+    fn parses_values() {
+        let options = run(&[
+            "--model",
+            "--out",
+            "report.md",
+            "--batch",
+            "25",
+            "--timeout",
+            "8",
+            "--bulk",
+            "--thinking",
+            "--body",
+            r#"{"top_p":0.9}"#,
+        ]);
+        assert!(options.model && options.bulk && options.thinking);
+        assert_eq!(options.out.as_deref(), Some("report.md"));
+        // Over MAX_BATCH is allowed: those batches count as the rules.
+        assert_eq!(options.batch, 25);
+        assert_eq!(options.timeout, Duration::from_secs(8));
+        assert_eq!(options.body, Some(json!({"top_p": 0.9})));
+    }
+
+    #[test]
+    fn help_ends_parsing() {
+        assert_eq!(parse(&["--help"]), Ok(Command::Help));
+        assert_eq!(parse(&["-h"]), Ok(Command::Help));
+        assert_eq!(parse(&["--bulk", "--help", "--bogus"]), Ok(Command::Help));
+    }
+
+    #[test]
+    fn rejects_bad_values_instead_of_falling_back_to_defaults() {
+        for args in [
+            &["--timeout", "8s"][..],
+            &["--timeout", "0"],
+            &["--timeout", "-1"],
+            &["--timeout"],
+            &["--batch", "0"],
+            &["--batch", "ten"],
+            &["--batch", "2.5"],
+            &["--batch"],
+            &["--out"],
+            &["--out", "--model"],
+            &["--body", "[1]"],
+            &["--body", "{"],
+            &["--body"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?} should be an error");
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_options() {
+        for args in [&["--bogus"][..], &["model"], &["--Model"], &["-m"], &[""]] {
+            let error = parse(args).unwrap_err();
+            assert!(error.starts_with("unknown option"), "{args:?}: {error}");
+        }
+    }
+
+    /// `report-rules.md` is what `cargo run -p pebble-notify-eval` prints.
+    #[tokio::test]
+    async fn rules_report_snapshot_is_up_to_date() {
+        let expected = report(&Options::default(), None).await;
+        assert!(!expected.all_failed);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pebble-notify/eval/report-rules.md");
+        if std::env::var_os("UPDATE_EVAL_REPORT").is_some() {
+            std::fs::write(&path, &expected.text).unwrap();
+            return;
+        }
+        let actual = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            actual.replace("\r\n", "\n") == expected.text,
+            "{} is stale; regenerate with `UPDATE_EVAL_REPORT=1 cargo test -p pebble-notify-eval`",
+            path.display()
+        );
     }
 }

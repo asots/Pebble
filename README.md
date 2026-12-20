@@ -165,7 +165,7 @@ The new location is used from the next launch.
 ### Prerequisites
 
 - Rust (stable)
-- Node.js 22 (18 or newer works)
+- Node.js 22.18 or newer
 - pnpm 9
 - The [Tauri system dependencies](https://tauri.app/start/prerequisites/) for your platform
 
@@ -192,7 +192,7 @@ Gmail and Outlook sign-in need your own OAuth client IDs in `.env`. IMAP and POP
 | `MICROSOFT_CLIENT_ID` | Microsoft public/native client ID, redirect URI `http://localhost`. |
 | `MICROSOFT_CLIENT_SECRET` | Optional; leave empty for public clients (PKCE). |
 
-In development the values are read from `.env`; release builds take them from the build environment and ignore `.env`.
+Builds embed the values at compile time, from the environment or else from `.env`; only debug builds also read them at runtime.
 
 ### Scripts
 
@@ -200,6 +200,7 @@ In development the values are read from `.env`; release builds take them from th
 | --- | --- |
 | `pnpm dev` | Run the desktop app in development mode. |
 | `pnpm dev:frontend` | Run only the Vite frontend. |
+| `pnpm verify` | Run the checks CI runs (Rust format, lints and tests; frontend tests and build). |
 | `pnpm test` | Frontend tests (Vitest). |
 | `pnpm check:i18n` | Check that English and Chinese strings match. |
 | `pnpm build:frontend` | Type-check and build the frontend. |
@@ -215,13 +216,15 @@ Bundles are written to `target/release/bundle/`.
 Pebble/
 |-- src/                    React frontend
 |   |-- app/                App shell, title bar, startup hooks
+|   |-- assets/             App icons
 |   |-- components/         Shared UI (lists, reader, sidebar, dialogs)
 |   |-- features/           Inbox, compose, search, Kanban, contacts,
 |   |                       snoozed, starred, mail archive, settings
 |   |-- hooks/              React hooks, queries and mutations
 |   |-- lib/                IPC API, i18n, helpers
 |   |-- locales/            English and Chinese strings
-|   `-- stores/             Zustand stores
+|   |-- stores/             Zustand stores
+|   `-- styles/             Global CSS and shared form styles
 |-- src-tauri/              Tauri app and IPC commands
 |-- crates/
 |   |-- pebble-core/        Shared types and errors
@@ -288,14 +291,7 @@ Pebble is under active development and fine for daily use, but mail clients hand
 
 ## Contributing
 
-Issues and pull requests are welcome. Keep patches focused and add tests for behaviour changes where practical. Before opening a pull request, run:
-
-```bash
-pnpm test
-pnpm check:i18n
-pnpm build:frontend
-cargo test --workspace
-```
+Issues and pull requests are welcome. Keep patches focused and add tests for behaviour changes where practical. Before opening a pull request, run `pnpm verify`: it runs the same checks as CI.
 
 ## License
 

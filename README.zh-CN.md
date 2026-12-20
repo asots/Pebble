@@ -165,7 +165,7 @@ Pebble 默认把数据库、搜索索引、附件、日志和偏好设置保存�
 ### 环境要求
 
 - Rust（stable）
-- Node.js 22（18 及以上即可）
+- Node.js 22.18 及以上
 - pnpm 9
 - 对应平台的 [Tauri 系统依赖](https://tauri.app/start/prerequisites/)
 
@@ -192,7 +192,7 @@ Gmail 和 Outlook 登录需要在 `.env` 里填写你自己的 OAuth 客户端 I
 | `MICROSOFT_CLIENT_ID` | Microsoft 公共/原生客户端 ID，重定向 URI 为 `http://localhost`。 |
 | `MICROSOFT_CLIENT_SECRET` | 可选；公共客户端（PKCE）留空即可。 |
 
-开发时从 `.env` 读取；正式构建从构建环境读取，忽略 `.env`。
+构建时会把这些值编译进应用，优先取环境变量，没有再取 `.env`；只有调试构建会在运行时再次读取。
 
 ### 常用命令
 
@@ -200,6 +200,7 @@ Gmail 和 Outlook 登录需要在 `.env` 里填写你自己的 OAuth 客户端 I
 | --- | --- |
 | `pnpm dev` | 以开发模式运行桌面应用。 |
 | `pnpm dev:frontend` | 只运行 Vite 前端。 |
+| `pnpm verify` | 运行 CI 的全部检查（Rust 格式、lint 和测试；前端测试和构建）。 |
 | `pnpm test` | 前端测试（Vitest）。 |
 | `pnpm check:i18n` | 检查中英文文案是否一致。 |
 | `pnpm build:frontend` | 类型检查并构建前端。 |
@@ -215,13 +216,15 @@ Gmail 和 Outlook 登录需要在 `.env` 里填写你自己的 OAuth 客户端 I
 Pebble/
 |-- src/                    React 前端
 |   |-- app/                应用外壳、标题栏、启动逻辑
+|   |-- assets/             应用图标
 |   |-- components/         通用组件（列表、阅读区、侧栏、对话框）
 |   |-- features/           收件箱、写信、搜索、看板、联系人、
 |   |                       稍后提醒、星标、邮件库、设置
 |   |-- hooks/              React hooks、查询与变更
 |   |-- lib/                IPC 接口、i18n、工具函数
 |   |-- locales/            中英文文案
-|   `-- stores/             Zustand 状态
+|   |-- stores/             Zustand 状态
+|   `-- styles/             全局 CSS 和表单样式
 |-- src-tauri/              Tauri 应用与 IPC 命令
 |-- crates/
 |   |-- pebble-core/        公共类型与错误
@@ -288,14 +291,7 @@ Pebble 仍在积极开发中，可以日常使用，但邮件客户端处理的�
 
 ## 参与贡献
 
-欢迎提交 Issue 和 Pull Request。请让改动保持聚焦，行为变化尽量附上测试。提交 PR 前请运行：
-
-```bash
-pnpm test
-pnpm check:i18n
-pnpm build:frontend
-cargo test --workspace
-```
+欢迎提交 Issue 和 Pull Request。请让改动保持聚焦，行为变化尽量附上测试。提交 PR 前请运行 `pnpm verify`，它和 CI 跑的检查相同。
 
 ## 许可证
 

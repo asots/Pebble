@@ -14,7 +14,11 @@
     "build:linux": "NO_STRIP=1 tauri build --bundles appimage,deb,rpm",
     "test": "vitest run",
     "test:watch": "vitest",
-    "check:i18n": "node scripts/check-i18n-keys.ts"
+    "check:i18n": "node scripts/check-i18n-keys.ts",
+    "verify": "node scripts/verify.mjs"
+  },
+  "engines": {
+    "node": ">=22.18"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",
