@@ -447,10 +447,19 @@ fn remove_deleted_from_search(
         );
     }
     let _guard = crate::commands::indexing::search_write_guard();
-    let mut removed = Vec::with_capacity(ids.len());
+    let mut markers = match store.get_search_pending_markers(ids) {
+        Ok(markers) => markers,
+        Err(e) => {
+            warn!("Failed to read search markers, leaving them for recovery: {e}");
+            Vec::new()
+        }
+    };
+    let mut removed = HashSet::with_capacity(ids.len());
     for id in ids {
         match search.remove_message(id) {
-            Ok(()) => removed.push(id.clone()),
+            Ok(()) => {
+                removed.insert(id.as_str());
+            }
             Err(e) => warn!("Failed to remove deleted message {id} from search index: {e}"),
         }
     }
@@ -458,7 +467,8 @@ fn remove_deleted_from_search(
         warn!("Failed to commit search index after batch delete; removals stay queued for recovery: {e}");
         return;
     }
-    if let Err(e) = store.clear_search_pending(&removed) {
+    markers.retain(|marker| removed.contains(marker.message_id.as_str()));
+    if let Err(e) = store.clear_search_pending_markers(&markers) {
         warn!("Search removals committed but recovery markers could not be cleared: {e}");
     }
 }

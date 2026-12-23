@@ -16,7 +16,7 @@ use pebble_rules::RuleEngine;
 use pebble_search::TantivySearch;
 use pebble_store::Store;
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
@@ -499,48 +499,183 @@ pub(crate) fn send_planned_notifications(app: &tauri::AppHandle, items: Vec<Noti
     }
 }
 
-/// Replay crash-recovery search operations. Only operations that were applied
-/// successfully are eligible for clearing, and their markers remain durable
-/// until the Tantivy commit itself succeeds.
+/// Bring the search documents of `ids` in line with the database, in one
+/// commit. A message that is deleted, gone or in no folder loses its document.
+///
+/// The `search_pending` markers cleared afterwards are the ones read before
+/// the messages were: a marker written since then belongs to a change this
+/// read may have missed, so it stays. On error every marker stays.
+pub(crate) fn refresh_index_from_store(
+    store: &Store,
+    search: &TantivySearch,
+    ids: &[String],
+) -> pebble_core::Result<()> {
+    refresh_index_with_commit(store, search, ids, || search.commit())
+}
+
+fn refresh_index_with_commit(
+    store: &Store,
+    search: &TantivySearch,
+    ids: &[String],
+    commit: impl FnOnce() -> pebble_core::Result<()>,
+) -> pebble_core::Result<()> {
+    const READ_BATCH: usize = 500;
+
+    let mut seen = HashSet::new();
+    let ids: Vec<String> = ids
+        .iter()
+        .filter(|id| seen.insert(id.as_str()))
+        .cloned()
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+
+    let _guard = search_write_guard();
+    let mut markers = store.get_search_pending_markers(&ids)?;
+    let mut indexed: HashSet<&str> = HashSet::new();
+    for chunk in ids.chunks(READ_BATCH) {
+        let mut live: HashMap<String, pebble_core::Message> = store
+            .get_messages_batch(chunk)?
+            .into_iter()
+            .filter(|message| !message.is_deleted)
+            .map(|message| (message.id.clone(), message))
+            .collect();
+        let mut folder_map = store.get_message_folder_ids_batch(chunk)?;
+        let mut docs = Vec::with_capacity(live.len());
+        for id in chunk {
+            let folder_ids = folder_map.remove(id).unwrap_or_default();
+            match live.remove(id) {
+                Some(message) if !folder_ids.is_empty() => {
+                    indexed.insert(id);
+                    docs.push((message, folder_ids));
+                }
+                _ => search.remove_message(id)?,
+            }
+        }
+        search.index_messages_batch(&docs)?;
+    }
+    commit()?;
+    // A removal that is queued while the message is still live has not
+    // happened yet; whoever queued it clears it.
+    markers.retain(|marker| {
+        marker.operation != "remove" || !indexed.contains(marker.message_id.as_str())
+    });
+    store.clear_search_pending_markers(&markers)
+}
+
+/// Replay crash-recovery search operations. The database decides what each
+/// document should be, and markers remain durable until the Tantivy commit
+/// that covers them succeeds.
 pub(crate) fn recover_pending_search_operations(
     store: &Store,
     search: &TantivySearch,
 ) -> pebble_core::Result<usize> {
-    let pending = store.list_search_pending()?;
-    let mut applied_ids = Vec::with_capacity(pending.len());
-    for (message_id, operation) in pending {
-        let result = if operation == "remove" {
-            search.remove_message(&message_id)
-        } else {
-            match store.get_message(&message_id) {
-                Ok(Some(message)) if !message.is_deleted => {
-                    match store.get_message_folder_ids(&message_id) {
-                        Ok(folder_ids) if !folder_ids.is_empty() => {
-                            search.index_message(&message, &folder_ids)
-                        }
-                        Ok(_) => search.remove_message(&message_id),
-                        Err(error) => Err(error),
-                    }
-                }
-                Ok(_) => search.remove_message(&message_id),
-                Err(error) => Err(error),
+    let ids: Vec<String> = store
+        .list_search_pending()?
+        .into_iter()
+        .map(|(message_id, _)| message_id)
+        .collect();
+    let mut recovered = 0;
+    let mut first_error = None;
+    for chunk in ids.chunks(FLUSH_MAX_DOCS) {
+        match refresh_index_from_store(store, search, chunk) {
+            Ok(()) => recovered += chunk.len(),
+            Err(error) => {
+                warn!(
+                    "Failed to recover {} search operations: {error}",
+                    chunk.len()
+                );
+                first_error.get_or_insert(error);
             }
-        };
-        match result {
-            Ok(()) => applied_ids.push(message_id),
-            Err(error) => warn!(
-                "Failed to recover search operation for message {}: {}",
-                message_id, error
-            ),
         }
     }
-
-    if applied_ids.is_empty() {
-        return Ok(0);
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(recovered),
     }
-    search.commit()?;
-    store.clear_search_pending(&applied_ids)?;
-    Ok(applied_ids.len())
+}
+
+/// How [`repair_index`] brought the index in line with the database.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum IndexRepair {
+    UpToDate,
+    /// Only the messages that differed were indexed or removed.
+    Repaired(u32),
+    Rebuilt(u32),
+}
+
+/// Differences up to this many messages, or a quarter of the mailbox, are
+/// repaired one by one; beyond that a rebuild is cheaper.
+const REPAIR_MAX_DIFF: usize = 1_000;
+
+/// Make the index hold the messages the database has. Safe while sync
+/// workers run: the comparison only picks candidates, and each candidate is
+/// decided again from the database under [`search_write_guard`].
+pub(crate) fn repair_index(
+    store: &Store,
+    search: &TantivySearch,
+    schema_changed: bool,
+) -> pebble_core::Result<IndexRepair> {
+    let indexed_count = search.doc_count();
+    let stored_count = store.count_all_messages()?;
+    if schema_changed {
+        info!("Search index schema changed, rebuild required");
+        return rebuild_index(store, search);
+    }
+    if indexed_count == stored_count {
+        return Ok(IndexRepair::UpToDate);
+    }
+    if indexed_count == 0 {
+        info!("Search index empty but DB has {stored_count} messages, rebuild required");
+        return rebuild_index(store, search);
+    }
+
+    let indexed = search.indexed_message_ids()?;
+    let stored: HashMap<String, bool> = store.list_live_message_ids()?.into_iter().collect();
+    // BTreeSet: a stable order, and each id once.
+    let mut differing: BTreeSet<&String> = BTreeSet::new();
+    let mut seen: HashSet<&String> = HashSet::with_capacity(indexed.len());
+    for id in &indexed {
+        // Gone from the database, or indexed twice.
+        if !stored.contains_key(id) || !seen.insert(id) {
+            differing.insert(id);
+        }
+    }
+    // Messages in no folder are left as they are: a rebuild indexes them and
+    // the live indexer does not, so neither state is a fault.
+    differing.extend(
+        stored
+            .iter()
+            .filter(|(id, filed)| **filed && !seen.contains(id))
+            .map(|(id, _)| id),
+    );
+    if differing.is_empty() {
+        return Ok(IndexRepair::UpToDate);
+    }
+    warn!(
+        "SQLite/Tantivy count mismatch (db={stored_count}, index={indexed_count}), {} messages differ",
+        differing.len()
+    );
+    if differing.len() > REPAIR_MAX_DIFF.max(stored.len() / 4) {
+        return rebuild_index(store, search);
+    }
+    let differing: Vec<String> = differing.into_iter().cloned().collect();
+    for chunk in differing.chunks(FLUSH_MAX_DOCS) {
+        refresh_index_from_store(store, search, chunk)?;
+    }
+    Ok(IndexRepair::Repaired(differing.len() as u32))
+}
+
+/// Full rebuild that also settles the recovery markers it covers: those that
+/// existed before it started. Later ones belong to work still under way.
+fn rebuild_index(store: &Store, search: &TantivySearch) -> pebble_core::Result<IndexRepair> {
+    let markers = store.list_search_pending_markers()?;
+    let count = do_reindex(store, search)?;
+    if let Err(error) = store.clear_search_pending_markers(&markers) {
+        warn!("Search rebuild committed but recovery markers could not be cleared: {error}");
+    }
+    Ok(IndexRepair::Rebuilt(count))
 }
 
 /// Flush policy for the live indexer: commit after this many documents or
@@ -548,13 +683,17 @@ pub(crate) fn recover_pending_search_operations(
 const FLUSH_MAX_DOCS: usize = 1_000;
 const FLUSH_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Result of processing one flush window on a blocking thread.
+/// A `mail:new` lists the ids of at most this many messages; without ids the
+/// frontend reloads its lists instead of merging.
+const MAIL_NEW_MAX_IDS: usize = 200;
+
+/// Result of announcing one batch of messages on a blocking thread.
 #[derive(Default)]
 struct FlushOutcome {
     /// One coalesced `mail:new` payload per account.
     events: Vec<serde_json::Value>,
     notifications: Vec<NotifyItem>,
-    /// Every new message decided in this window (logged once each).
+    /// Every new message decided in this batch (logged once each).
     triaged: Vec<smart_notify::Triaged>,
     /// A follow-up completed or a deadline was found (the feed changed).
     agent_events_changed: bool,
@@ -562,32 +701,93 @@ struct FlushOutcome {
     model_candidates: Vec<crate::model_triage::ModelCandidate>,
 }
 
-/// Receive newly stored messages from the sync worker, apply rules, index
-/// them for search and notify the frontend.
+/// Receive newly stored messages from the sync worker, apply rules, notify
+/// the frontend and index them for search.
 ///
-/// Messages are processed in flush windows (≤ [`FLUSH_MAX_DOCS`] or
-/// [`FLUSH_MAX_DELAY`]); each window does one batched DB read, one Tantivy
-/// commit, and emits at most one `mail:new` per account (same event name and
-/// payload shape as before; `folder_ids` is the union for that account).
-/// All store/index work runs on the blocking pool.
+/// Announcing (rules, notification decision, `mail:new`) and indexing run on
+/// different clocks. Mail that arrives after [`FLUSH_MAX_DELAY`] of quiet is
+/// announced at once; mail that keeps coming is announced once per flush
+/// window. The Tantivy commit always waits for the end of the window
+/// (≤ [`FLUSH_MAX_DOCS`] or [`FLUSH_MAX_DELAY`]), so announcing early adds no
+/// commits. Until that commit the messages are held in `search_pending`, so
+/// a crash in between only delays their indexing to the next start.
+///
+/// Each announcement emits at most one `mail:new` per account (`folder_ids`
+/// is the union for that account). All store/index work runs on the blocking
+/// pool.
 pub async fn index_new_messages(
     search: &Arc<TantivySearch>,
     store: &Arc<Store>,
     rx: &mut mpsc::UnboundedReceiver<pebble_mail::StoredMessage>,
     app: Option<tauri::AppHandle>,
 ) {
-    let mut engine: Option<Arc<RuleEngine>> = None;
-    let mut rules_fingerprint: Option<String> = None;
-    let mut reconciliation_pending_ids: Vec<String> = Vec::new();
+    run_indexer(search, store, rx, |outcome| {
+        if let Some(ref app) = app {
+            deliver_outcome(app, outcome);
+        }
+    })
+    .await;
+}
+
+fn deliver_outcome(app: &tauri::AppHandle, outcome: FlushOutcome) {
+    for payload in outcome.events {
+        let _ = app.emit(events::MAIL_NEW, payload);
+    }
+    if !outcome.triaged.is_empty() {
+        let _ = app.emit(events::NOTIFY_CHANGED, ());
+    }
+    if outcome.agent_events_changed {
+        let _ = app.emit(events::AGENT_EVENTS_CHANGED, ());
+    }
+    send_planned_notifications(app, outcome.notifications);
+    if !outcome.model_candidates.is_empty() {
+        tauri::async_runtime::spawn(crate::model_triage::refine(
+            app.clone(),
+            outcome.model_candidates,
+        ));
+    }
+}
+
+/// The loop behind [`index_new_messages`]. Returns how many index commits it
+/// asked for.
+async fn run_indexer(
+    search: &Arc<TantivySearch>,
+    store: &Arc<Store>,
+    rx: &mut mpsc::UnboundedReceiver<pebble_mail::StoredMessage>,
+    mut deliver: impl FnMut(FlushOutcome),
+) -> usize {
+    let mut rules = LoadedRules::default();
+    let mut last_announced: Option<tokio::time::Instant> = None;
+    let mut retry_ids: Vec<String> = Vec::new();
+    let mut commits = 0;
     let mut closed = false;
 
     while !closed {
         let Some(first) = rx.recv().await else {
             break;
         };
-        let mut batch = vec![first];
         let deadline = tokio::time::Instant::now() + FLUSH_MAX_DELAY;
+        let mut batch = vec![first];
         while batch.len() < FLUSH_MAX_DOCS {
+            let Ok(stored) = rx.try_recv() else {
+                break;
+            };
+            batch.push(stored);
+        }
+
+        let mut to_index: Vec<String> = Vec::new();
+        if last_announced.is_none_or(|at| at.elapsed() >= FLUSH_MAX_DELAY) {
+            let ready = std::mem::take(&mut batch);
+            to_index.extend(ready.iter().map(|stored| stored.message.id.clone()));
+            if let Some(outcome) = announce(search, store, &mut rules, ready).await {
+                if !outcome.events.is_empty() {
+                    last_announced = Some(tokio::time::Instant::now());
+                }
+                deliver(outcome);
+            }
+        }
+
+        while to_index.len() + batch.len() < FLUSH_MAX_DOCS {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Some(stored)) => batch.push(stored),
                 Ok(None) => {
@@ -597,22 +797,63 @@ pub async fn index_new_messages(
                 Err(_) => break,
             }
         }
+        if !batch.is_empty() {
+            to_index.extend(batch.iter().map(|stored| stored.message.id.clone()));
+            if let Some(outcome) = announce(search, store, &mut rules, batch).await {
+                if !outcome.events.is_empty() {
+                    last_announced = Some(tokio::time::Instant::now());
+                }
+                deliver(outcome);
+            }
+        }
 
-        // Reload rules only when the rules' content changed (see
-        // `pebble_store::rules::rules_fingerprint`).
+        to_index.append(&mut retry_ids);
+        commits += 1;
+        let search = Arc::clone(search);
+        let store = Arc::clone(store);
+        let result = tokio::task::spawn_blocking(move || {
+            refresh_index_from_store(&store, &search, &to_index).map_err(|e| (e, to_index))
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err((e, mut ids))) => {
+                // The markers are kept: the next flush tries again, and past
+                // this many ids startup recovery does.
+                error!("Failed to update search index: {e}");
+                ids.truncate(FLUSH_MAX_DOCS);
+                retry_ids = ids;
+            }
+            Err(e) => error!("Search indexing task failed: {e}"),
+        }
+    }
+    commits
+}
+
+/// The rule engine, rebuilt only when the rules' content changed (see
+/// `pebble_store::rules::rules_fingerprint`).
+#[derive(Default)]
+struct LoadedRules {
+    engine: Option<Arc<RuleEngine>>,
+    fingerprint: Option<String>,
+}
+
+impl LoadedRules {
+    async fn refresh(&mut self, store: &Arc<Store>) {
         match store
             .with_read_async(pebble_store::rules::rules_fingerprint)
             .await
         {
-            Ok(fingerprint) if rules_fingerprint.as_deref() != Some(fingerprint.as_str()) => {
+            Ok(fingerprint) if self.fingerprint.as_deref() != Some(fingerprint.as_str()) => {
                 let store = Arc::clone(store);
                 match tokio::task::spawn_blocking(move || store.list_rules()).await {
                     Ok(Ok(rules)) => {
-                        engine = (!rules.is_empty()).then(|| Arc::new(RuleEngine::new(&rules)));
-                        if let Some(ref e) = engine {
+                        self.engine =
+                            (!rules.is_empty()).then(|| Arc::new(RuleEngine::new(&rules)));
+                        if let Some(ref e) = self.engine {
                             info!("Rule engine loaded with {} rules", e.rule_count());
                         }
-                        rules_fingerprint = Some(fingerprint);
+                        self.fingerprint = Some(fingerprint);
                     }
                     Ok(Err(e)) => warn!("Failed to load rules: {e}"),
                     Err(e) => warn!("Failed to load rules: {e}"),
@@ -621,98 +862,103 @@ pub async fn index_new_messages(
             Ok(_) => {}
             Err(e) => warn!("Failed to check rules for changes: {e}"),
         }
-
-        let search_for_batch = Arc::clone(search);
-        let store_for_batch = Arc::clone(store);
-        let engine_for_batch = engine.clone();
-        let mut pending_ids = std::mem::take(&mut reconciliation_pending_ids);
-        let result = tokio::task::spawn_blocking(move || {
-            let outcome = process_flush_window(
-                &store_for_batch,
-                &search_for_batch,
-                engine_for_batch.as_deref(),
-                batch,
-                &mut pending_ids,
-            );
-            (outcome, pending_ids)
-        })
-        .await;
-        let outcome = match result {
-            Ok((outcome, pending_ids)) => {
-                reconciliation_pending_ids = pending_ids;
-                outcome
-            }
-            Err(e) => {
-                error!("Search indexing task failed: {e}");
-                continue;
-            }
-        };
-
-        if let Some(ref app) = app {
-            for payload in outcome.events {
-                let _ = app.emit(events::MAIL_NEW, payload);
-            }
-            if !outcome.triaged.is_empty() {
-                let _ = app.emit(events::NOTIFY_CHANGED, ());
-            }
-            if outcome.agent_events_changed {
-                let _ = app.emit(events::AGENT_EVENTS_CHANGED, ());
-            }
-            send_planned_notifications(app, outcome.notifications);
-            if !outcome.model_candidates.is_empty() {
-                tauri::async_runtime::spawn(crate::model_triage::refine(
-                    app.clone(),
-                    outcome.model_candidates,
-                ));
-            }
-        }
     }
 }
 
-/// Apply rules, refresh the search documents of a flush window from the
-/// latest DB state (one batched read), and commit once.
-fn process_flush_window(
+/// Run [`announce_batch`] on the blocking pool; `None` when it panicked.
+async fn announce(
+    search: &Arc<TantivySearch>,
+    store: &Arc<Store>,
+    rules: &mut LoadedRules,
+    batch: Vec<pebble_mail::StoredMessage>,
+) -> Option<FlushOutcome> {
+    rules.refresh(store).await;
+    let search = Arc::clone(search);
+    let store = Arc::clone(store);
+    let engine = rules.engine.clone();
+    tokio::task::spawn_blocking(move || announce_batch(&store, &search, engine.as_deref(), &batch))
+        .await
+        .map_err(|e| error!("Processing new messages failed: {e}"))
+        .ok()
+}
+
+/// What one `mail:new` covers.
+struct AccountArrivals {
+    account_id: String,
+    /// Index of the newest message in the batch.
+    newest: usize,
+    folder_ids: Vec<String>,
+    message_ids: Vec<String>,
+    /// A rule acted on one of the messages, so it may have been moved.
+    rules_applied: bool,
+}
+
+impl AccountArrivals {
+    fn add_folders(&mut self, folder_ids: impl IntoIterator<Item = String>) {
+        for folder_id in folder_ids {
+            if !self.folder_ids.contains(&folder_id) {
+                self.folder_ids.push(folder_id);
+            }
+        }
+    }
+
+    fn event_payload(self, batch: &[pebble_mail::StoredMessage]) -> serde_json::Value {
+        let mut payload = new_mail_event_payload(&batch[self.newest]);
+        payload["folder_ids"] = json!(self.folder_ids);
+        if self.message_ids.len() <= MAIL_NEW_MAX_IDS {
+            payload["message_ids"] = json!(self.message_ids);
+        }
+        payload
+    }
+}
+
+/// Apply rules, decide notifications and build the events for a batch, and
+/// queue its messages for indexing. The queue entry is durable when this
+/// returns, so the events may go out before the index is written.
+fn announce_batch(
     store: &Store,
     search: &TantivySearch,
     engine: Option<&RuleEngine>,
-    batch: Vec<pebble_mail::StoredMessage>,
-    reconciliation_pending_ids: &mut Vec<String>,
+    batch: &[pebble_mail::StoredMessage],
 ) -> FlushOutcome {
     let mut outcome = FlushOutcome::default();
     let mut triage = smart_notify::TriageCache::default();
     let minute_of_day = smart_notify::local_minute_of_day();
     let now = pebble_core::now_timestamp();
     let labels = notifications::notification_labels();
-    // account_id -> (newest stored message, union of folder ids)
-    let mut per_account: Vec<(String, usize, Vec<String>)> = Vec::new();
+    let mut per_account: Vec<AccountArrivals> = Vec::new();
 
     for (idx, stored) in batch.iter().enumerate() {
         if stored.reconciliation {
             continue;
         }
         let account_id = &stored.message.account_id;
-        match per_account
-            .iter_mut()
-            .find(|(account, _, _)| account == account_id)
-        {
-            Some((_, newest, folders)) => {
-                if stored.message.date >= batch[*newest].message.date {
-                    *newest = idx;
-                }
-                for folder_id in &stored.folder_ids {
-                    if !folders.contains(folder_id) {
-                        folders.push(folder_id.clone());
-                    }
-                }
-            }
-            None => per_account.push((account_id.clone(), idx, stored.folder_ids.clone())),
+        let position = per_account
+            .iter()
+            .position(|arrivals| arrivals.account_id == *account_id)
+            .unwrap_or_else(|| {
+                per_account.push(AccountArrivals {
+                    account_id: account_id.clone(),
+                    newest: idx,
+                    folder_ids: Vec::new(),
+                    message_ids: Vec::new(),
+                    rules_applied: false,
+                });
+                per_account.len() - 1
+            });
+        let arrivals = &mut per_account[position];
+        if stored.message.date >= batch[arrivals.newest].message.date {
+            arrivals.newest = idx;
         }
+        arrivals.add_folders(stored.folder_ids.iter().cloned());
+        arrivals.message_ids.push(stored.message.id.clone());
 
         // Rules run first so the notification decision sees what they did
         // (a rule that marks read or files the message away must not notify).
         let actions = engine
             .map(|engine| engine.evaluate(&stored.message))
             .unwrap_or_default();
+        arrivals.rules_applied |= !actions.is_empty();
         for action in &actions {
             if let Err(e) = apply_rule_action(store, account_id, &stored.message.id, action) {
                 warn!("Rule action failed for message {}: {e}", stored.message.id);
@@ -837,102 +1083,30 @@ fn process_flush_window(
         outcome.triaged.push(triaged);
     }
 
-    for (_, newest, folders) in per_account {
-        let mut payload = new_mail_event_payload(&batch[newest]);
-        payload["folder_ids"] = json!(folders);
-        outcome.events.push(payload);
+    for mut arrivals in per_account {
+        if arrivals.rules_applied {
+            // The folders a rule moved mail to must refresh as well.
+            match store.get_message_folder_ids_batch(&arrivals.message_ids) {
+                Ok(folders) => arrivals.add_folders(folders.into_values().flatten()),
+                Err(e) => warn!("Failed to load folders after rules: {e}"),
+            }
+        }
+        outcome.events.push(arrivals.event_payload(batch));
     }
 
-    let mut ids: Vec<String> = Vec::with_capacity(batch.len());
-    let mut seen = HashSet::new();
-    for stored in &batch {
-        if seen.insert(stored.message.id.as_str()) {
-            ids.push(stored.message.id.clone());
-        }
-    }
-
-    {
-        let _guard = search_write_guard();
-        let refreshed = store.get_messages_batch(&ids).and_then(|messages| {
-            store
-                .get_message_folder_ids_batch(&ids)
-                .map(|folders| (messages, folders))
-        });
-        let (messages, mut folder_map) = match refreshed {
-            Ok(value) => value,
-            Err(e) => {
-                warn!(
-                    "Failed to reload {} messages before indexing: {e}",
-                    ids.len()
-                );
-                return outcome;
-            }
-        };
-        let mut live: HashMap<String, pebble_core::Message> = messages
-            .into_iter()
-            .filter(|message| !message.is_deleted)
-            .map(|message| (message.id.clone(), message))
-            .collect();
-        let mut docs = Vec::new();
-        let mut applied = HashSet::new();
-        for id in &ids {
-            let folder_ids = folder_map.remove(id).unwrap_or_default();
-            match live.remove(id) {
-                Some(message) if !folder_ids.is_empty() => docs.push((message, folder_ids)),
-                _ => match search.remove_message(id) {
-                    Ok(()) => {
-                        applied.insert(id.clone());
-                    }
-                    Err(e) => warn!("Failed to remove stale search document {id}: {e}"),
-                },
-            }
-        }
-        if !docs.is_empty() {
-            match search.index_messages_batch(&docs) {
-                Ok(()) => applied.extend(docs.iter().map(|(message, _)| message.id.clone())),
-                Err(e) => warn!("Failed to index batch of {} messages: {e}", docs.len()),
-            }
-        }
-
-        for stored in &batch {
-            if stored.reconciliation
-                && applied.contains(&stored.message.id)
-                && !reconciliation_pending_ids.contains(&stored.message.id)
-            {
-                reconciliation_pending_ids.push(stored.message.id.clone());
-            }
-        }
-
-        if let Err(e) =
-            commit_search_batch_and_clear_recovery(search, store, reconciliation_pending_ids)
-        {
-            // Documents stay buffered in the writer and markers are kept;
-            // the next flush retries the commit.
-            error!("Failed to commit search index: {e}");
+    let ids: Vec<String> = batch
+        .iter()
+        .map(|stored| stored.message.id.clone())
+        .collect();
+    if let Err(e) = store.mark_search_index_pending(&ids) {
+        // Without a durable marker a crash would lose these documents, so
+        // write them before anything is announced.
+        warn!("Failed to queue {} messages for indexing: {e}", ids.len());
+        if let Err(e) = refresh_index_from_store(store, search, &ids) {
+            error!("Failed to update search index: {e}");
         }
     }
     outcome
-}
-
-fn commit_search_batch_and_clear_recovery(
-    search: &TantivySearch,
-    store: &Store,
-    reconciliation_pending_ids: &mut Vec<String>,
-) -> pebble_core::Result<()> {
-    finalize_recovery_markers_after_commit(store, reconciliation_pending_ids, || search.commit())
-}
-
-fn finalize_recovery_markers_after_commit(
-    store: &Store,
-    reconciliation_pending_ids: &mut Vec<String>,
-    commit: impl FnOnce() -> pebble_core::Result<()>,
-) -> pebble_core::Result<()> {
-    commit()?;
-    if !reconciliation_pending_ids.is_empty() {
-        store.clear_search_pending(reconciliation_pending_ids)?;
-        reconciliation_pending_ids.clear();
-    }
-    Ok(())
 }
 
 /// Apply a single rule action to a message.
@@ -1120,9 +1294,10 @@ mod rule_writeback_tests {
     #[cfg(any(target_os = "linux", windows))]
     use super::is_notification_open_action;
     use super::{
-        apply_rule_action, finalize_recovery_markers_after_commit, new_mail_event_payload,
-        notification_open_payload, plan_notifications, process_flush_window,
-        recover_pending_search_operations, should_send_new_mail_notification, NotifyItem,
+        announce_batch, apply_rule_action, new_mail_event_payload, notification_open_payload,
+        plan_notifications, recover_pending_search_operations, refresh_index_from_store,
+        refresh_index_with_commit, repair_index, run_indexer, should_send_new_mail_notification,
+        FlushOutcome, IndexRepair, NotifyItem, FLUSH_MAX_DELAY, FLUSH_MAX_DOCS, MAIL_NEW_MAX_IDS,
     };
     use pebble_core::*;
     use pebble_rules::types::RuleAction;
@@ -1257,24 +1432,306 @@ mod rule_writeback_tests {
         }
     }
 
-    #[test]
-    fn reconciliation_marker_survives_failed_search_commit() {
-        let store = Store::open_in_memory().unwrap();
-        let message_id = "reconcile-message".to_string();
-        store
-            .add_search_pending(std::slice::from_ref(&message_id), "remove")
-            .unwrap();
-        let mut ids = vec![message_id.clone()];
+    /// Announce and index one batch, as a whole flush window does.
+    fn process_flush_window(
+        store: &Store,
+        search: &TantivySearch,
+        engine: Option<&pebble_rules::RuleEngine>,
+        batch: Vec<pebble_mail::StoredMessage>,
+    ) -> FlushOutcome {
+        let outcome = announce_batch(store, search, engine, &batch);
+        let ids: Vec<String> = batch.into_iter().map(|stored| stored.message.id).collect();
+        refresh_index_from_store(store, search, &ids).unwrap();
+        outcome
+    }
 
-        let result = finalize_recovery_markers_after_commit(&store, &mut ids, || {
+    #[test]
+    fn markers_survive_a_failed_search_commit() {
+        let (store, search, account, folder) = triage_setup("all");
+        let stored = new_inbox_message(&store, &account, &folder, "ann@example.com");
+        let ids = vec![stored.message.id.clone()];
+        announce_batch(&store, &search, None, &[stored]);
+
+        let result = refresh_index_with_commit(&store, &search, &ids, || {
             Err(PebbleError::Internal("injected commit failure".to_string()))
         });
 
         assert!(result.is_err());
-        assert_eq!(ids, vec![message_id.clone()]);
         assert_eq!(
             store.list_search_pending().unwrap(),
-            vec![(message_id, "remove".to_string())]
+            vec![(ids[0].clone(), "index".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_change_made_while_indexing_keeps_its_marker() {
+        let (store, search, account, folder) = triage_setup("all");
+        let stored = new_inbox_message(&store, &account, &folder, "ann@example.com");
+        let ids = vec![stored.message.id.clone()];
+        announce_batch(&store, &search, None, &[stored]);
+
+        // The message is deleted after its state was read for the index.
+        refresh_index_with_commit(&store, &search, &ids, || {
+            store.soft_delete_message(&ids[0]).unwrap();
+            store.add_search_pending(&ids, "remove").unwrap();
+            search.commit()
+        })
+        .unwrap();
+        assert_eq!(
+            store.list_search_pending().unwrap(),
+            vec![(ids[0].clone(), "remove".to_string())]
+        );
+        assert_eq!(search.doc_count(), 1);
+
+        // So a crash right now still removes the document at the next start.
+        recover_pending_search_operations(&store, &search).unwrap();
+        assert_eq!(search.doc_count(), 0);
+        assert!(store.list_search_pending().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_crash_between_the_event_and_the_commit_is_recovered() {
+        let (store, search, account, folder) = triage_setup("all");
+        let batch: Vec<_> = (0..3)
+            .map(|_| new_inbox_message(&store, &account, &folder, "ann@example.com"))
+            .collect();
+        let outcome = announce_batch(&store, &search, None, &batch);
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(search.doc_count(), 0, "the event comes before the index");
+
+        // Next start: a fresh index object, only the store survived.
+        let search = TantivySearch::open_in_memory().unwrap();
+        assert_eq!(
+            recover_pending_search_operations(&store, &search).unwrap(),
+            3
+        );
+        assert_eq!(search.doc_count(), 3);
+        assert!(store.list_search_pending().unwrap().is_empty());
+    }
+
+    #[test]
+    fn events_list_the_messages_and_the_folders_rules_moved_them_to() {
+        let (store, search, mut account, _) = triage_setup("all");
+        account.id = new_id();
+        account.email = "pop@example.com".into();
+        account.provider = ProviderType::Pop3;
+        store.insert_account(&account).unwrap();
+        let inbox = test_folder(&account.id);
+        store.insert_folder(&inbox).unwrap();
+        let target = test_label(&account.id, "__local_lists", "Lists");
+        store.insert_folder(&target).unwrap();
+        let engine = pebble_rules::RuleEngine::new(&[pebble_core::Rule {
+            id: "r".into(),
+            name: "move".into(),
+            priority: 0,
+            conditions: r#"{"operator":"and","conditions":[{"field":"from","op":"contains","value":"list"}]}"#.into(),
+            actions: r#"[{"type":"MoveToFolder","value":"Lists"}]"#.into(),
+            is_enabled: true,
+            created_at: 0,
+            updated_at: 0,
+        }]);
+        let moved = new_inbox_message(&store, &account, &inbox, "list@example.com");
+        let id = moved.message.id.clone();
+        let outcome = announce_batch(&store, &search, Some(&engine), &[moved]);
+        assert_eq!(outcome.events[0]["message_ids"], serde_json::json!([id]));
+        assert_eq!(
+            outcome.events[0]["folder_ids"],
+            serde_json::json!([inbox.id, target.id])
+        );
+    }
+
+    #[test]
+    fn a_large_batch_is_announced_without_ids() {
+        let (store, search, account, folder) = triage_setup("all");
+        let mut batch: Vec<_> = (0..=MAIL_NEW_MAX_IDS)
+            .map(|_| new_inbox_message(&store, &account, &folder, "ann@example.com"))
+            .collect();
+        for stored in &mut batch {
+            stored.notify = false;
+        }
+        let outcome = announce_batch(&store, &search, None, &batch);
+        assert!(outcome.events[0].get("message_ids").is_none());
+        let outcome = announce_batch(&store, &search, None, &batch[1..]);
+        assert_eq!(
+            outcome.events[0]["message_ids"].as_array().unwrap().len(),
+            MAIL_NEW_MAX_IDS
+        );
+    }
+
+    struct Indexer {
+        store: std::sync::Arc<Store>,
+        search: std::sync::Arc<TantivySearch>,
+        account: Account,
+        folder: Folder,
+        tx: tokio::sync::mpsc::UnboundedSender<pebble_mail::StoredMessage>,
+        outcomes: tokio::sync::mpsc::UnboundedReceiver<(tokio::time::Instant, FlushOutcome)>,
+        task: tokio::task::JoinHandle<usize>,
+    }
+
+    impl Indexer {
+        fn start() -> Self {
+            let (store, search, account, folder) = triage_setup("all");
+            let (store, search) = (std::sync::Arc::new(store), std::sync::Arc::new(search));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (outcome_tx, outcomes) = tokio::sync::mpsc::unbounded_channel();
+            let (task_store, task_search) = (store.clone(), search.clone());
+            let task = tokio::spawn(async move {
+                run_indexer(&task_search, &task_store, &mut rx, |outcome| {
+                    let _ = outcome_tx.send((tokio::time::Instant::now(), outcome));
+                })
+                .await
+            });
+            Self {
+                store,
+                search,
+                account,
+                folder,
+                tx,
+                outcomes,
+                task,
+            }
+        }
+
+        fn deliver(&self) {
+            let mut stored =
+                new_inbox_message(&self.store, &self.account, &self.folder, "ann@example.com");
+            stored.notify = false;
+            self.tx.send(stored).unwrap();
+        }
+
+        async fn announced(&mut self) -> (tokio::time::Instant, usize) {
+            let (at, outcome) = self.outcomes.recv().await.unwrap();
+            let ids = outcome.events[0]["message_ids"].as_array().unwrap();
+            (at, ids.len())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_single_mail_is_announced_at_once_and_indexed_later() {
+        let mut indexer = Indexer::start();
+        for _ in 0..2 {
+            let sent = tokio::time::Instant::now();
+            indexer.deliver();
+            let (at, count) = indexer.announced().await;
+            assert_eq!(count, 1);
+            assert_eq!(at - sent, std::time::Duration::ZERO);
+            assert_eq!(indexer.store.list_search_pending().unwrap().len(), 1);
+            // Quiet for longer than the window: the next one leads again.
+            tokio::time::sleep(FLUSH_MAX_DELAY * 2).await;
+            assert!(indexer.store.list_search_pending().unwrap().is_empty());
+        }
+        assert_eq!(indexer.search.doc_count(), 2);
+        drop(indexer.tx);
+        assert_eq!(indexer.task.await.unwrap(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mail_that_keeps_coming_is_coalesced() {
+        let mut indexer = Indexer::start();
+        let start = tokio::time::Instant::now();
+        indexer.deliver();
+        assert_eq!(indexer.announced().await.1, 1);
+        for _ in 0..5 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            indexer.deliver();
+        }
+        let (at, count) = indexer.announced().await;
+        assert_eq!(count, 5, "the rest of the burst is one event");
+        assert_eq!(at - start, FLUSH_MAX_DELAY);
+        // Still within two seconds of that event: a full window again.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let sent = tokio::time::Instant::now();
+        indexer.deliver();
+        assert_eq!(indexer.announced().await.0 - sent, FLUSH_MAX_DELAY);
+        drop(indexer.tx);
+        assert_eq!(indexer.task.await.unwrap(), 2, "one commit per window");
+        assert_eq!(indexer.search.doc_count(), 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_sync_commits_once_per_full_window() {
+        let indexer = Indexer::start();
+        let total = FLUSH_MAX_DOCS * 2 + 10;
+        for i in 0..total {
+            indexer.deliver();
+            if i % 50 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        drop(indexer.tx);
+        assert_eq!(indexer.task.await.unwrap(), 3);
+        assert_eq!(indexer.search.doc_count(), total as u64);
+        assert!(indexer.store.list_search_pending().unwrap().is_empty());
+    }
+
+    #[test]
+    fn index_repair_touches_only_what_differs() {
+        let (store, search, account, folder) = triage_setup("all");
+        let batch: Vec<_> = (0..5)
+            .map(|_| new_inbox_message(&store, &account, &folder, "ann@example.com"))
+            .collect();
+        let ids: Vec<String> = batch.iter().map(|s| s.message.id.clone()).collect();
+        assert_eq!(
+            repair_index(&store, &search, false).unwrap(),
+            IndexRepair::Rebuilt(5),
+            "an empty index is rebuilt"
+        );
+        assert_eq!(
+            repair_index(&store, &search, false).unwrap(),
+            IndexRepair::UpToDate
+        );
+        assert_eq!(
+            repair_index(&store, &search, true).unwrap(),
+            IndexRepair::Rebuilt(5),
+            "a new schema is rebuilt"
+        );
+
+        // One missing document, two for messages that are gone.
+        search.remove_message(&ids[0]).unwrap();
+        search.commit().unwrap();
+        store.soft_delete_message(&ids[1]).unwrap();
+        store.hard_delete_messages(&ids[2..3]).unwrap();
+        assert_eq!(
+            repair_index(&store, &search, false).unwrap(),
+            IndexRepair::Repaired(3)
+        );
+        let mut indexed = search.indexed_message_ids().unwrap();
+        indexed.sort();
+        let mut expected = vec![ids[0].clone(), ids[3].clone(), ids[4].clone()];
+        expected.sort();
+        assert_eq!(indexed, expected);
+        assert_eq!(
+            repair_index(&store, &search, false).unwrap(),
+            IndexRepair::UpToDate
+        );
+    }
+
+    #[test]
+    fn index_repair_leaves_messages_without_a_folder_alone() {
+        let (store, search, account, folder) = triage_setup("all");
+        let filed = new_inbox_message(&store, &account, &folder, "ann@example.com");
+        process_flush_window(&store, &search, None, vec![filed]);
+        let mut unfiled = test_message(&account.id);
+        unfiled.remote_id = "unfiled".into();
+        store.insert_message(&unfiled, &[]).unwrap();
+        assert_eq!(
+            repair_index(&store, &search, false).unwrap(),
+            IndexRepair::UpToDate
+        );
+        assert_eq!(search.doc_count(), 1);
+    }
+
+    #[test]
+    fn a_large_index_difference_is_rebuilt() {
+        let (store, search, account, folder) = triage_setup("all");
+        let first = new_inbox_message(&store, &account, &folder, "ann@example.com");
+        process_flush_window(&store, &search, None, vec![first]);
+        for _ in 0..=super::REPAIR_MAX_DIFF {
+            new_inbox_message(&store, &account, &folder, "ann@example.com");
+        }
+        assert_eq!(
+            repair_index(&store, &search, false).unwrap(),
+            IndexRepair::Rebuilt(super::REPAIR_MAX_DIFF as u32 + 2)
         );
     }
 
@@ -1390,8 +1847,7 @@ mod rule_writeback_tests {
             });
         }
         let newest = batch.last().unwrap().message.id.clone();
-        let mut pending = Vec::new();
-        let outcome = process_flush_window(&store, &search, None, batch, &mut pending);
+        let outcome = process_flush_window(&store, &search, None, batch);
         assert_eq!(
             outcome.events.len(),
             1,
@@ -1555,13 +2011,7 @@ mod rule_writeback_tests {
         let robot = new_inbox_message(&store, &account, &folder, "robot@example.com");
         let person = new_inbox_message(&store, &account, &folder, "ann@example.com");
         let person_id = person.message.id.clone();
-        let outcome = process_flush_window(
-            &store,
-            &search,
-            Some(&engine),
-            vec![robot, person],
-            &mut Vec::new(),
-        );
+        let outcome = process_flush_window(&store, &search, Some(&engine), vec![robot, person]);
         let notified: Vec<_> = outcome
             .notifications
             .iter()
@@ -1587,10 +2037,9 @@ mod rule_writeback_tests {
         let muted = new_inbox_message(&store, &account, &folder, "a@noisy.example");
         let person = new_inbox_message(&store, &account, &folder, "ann@example.com");
         let repeat = person.clone();
-        let outcome =
-            process_flush_window(&store, &search, None, vec![muted, person], &mut Vec::new());
+        let outcome = process_flush_window(&store, &search, None, vec![muted, person]);
         assert_eq!(outcome.notifications.len(), 1);
-        let again = process_flush_window(&store, &search, None, vec![repeat], &mut Vec::new());
+        let again = process_flush_window(&store, &search, None, vec![repeat]);
         assert!(
             again.notifications.is_empty(),
             "the same message is notified at most once"
@@ -1616,13 +2065,8 @@ mod rule_writeback_tests {
         let mut newsletter = new_inbox_message(&store, &account, &folder, "news@shop.example");
         newsletter.signals.bulk = true;
         let known_id = known.message.id.clone();
-        let outcome = process_flush_window(
-            &store,
-            &search,
-            None,
-            vec![known, stranger, newsletter],
-            &mut Vec::new(),
-        );
+        let outcome =
+            process_flush_window(&store, &search, None, vec![known, stranger, newsletter]);
         let notified: Vec<_> = outcome
             .notifications
             .iter()
@@ -1640,7 +2084,7 @@ mod rule_writeback_tests {
             name: None,
             address: "bob@example.com".into(),
         }];
-        let outcome = process_flush_window(&store, &search, None, vec![own], &mut Vec::new());
+        let outcome = process_flush_window(&store, &search, None, vec![own]);
         assert!(outcome.notifications.is_empty());
         assert_eq!(
             store.sent_count_to(&account.id, "bob@example.com").unwrap(),
@@ -1669,7 +2113,7 @@ mod rule_writeback_tests {
         reply.message.thread_id = Some("thread-1".into());
         let reply_id = reply.message.id.clone();
 
-        let outcome = process_flush_window(&store, &search, None, vec![auto], &mut Vec::new());
+        let outcome = process_flush_window(&store, &search, None, vec![auto]);
         assert!(
             outcome.notifications.is_empty(),
             "an out-of-office reply is not the answer"
@@ -1679,7 +2123,7 @@ mod rule_writeback_tests {
             "active"
         );
 
-        let outcome = process_flush_window(&store, &search, None, vec![reply], &mut Vec::new());
+        let outcome = process_flush_window(&store, &search, None, vec![reply]);
         assert_eq!(outcome.notifications.len(), 1);
         assert!(outcome.agent_events_changed);
         let done = store.get_thread_watch(&watch.id).unwrap().unwrap();
@@ -1708,7 +2152,7 @@ mod rule_writeback_tests {
         let mut reply = new_inbox_message(&store, &account, &folder, "vendor@supplier.example");
         reply.message.thread_id = Some("thread-3".into());
         reply.notify = false;
-        let outcome = process_flush_window(&store, &search, None, vec![reply], &mut Vec::new());
+        let outcome = process_flush_window(&store, &search, None, vec![reply]);
         assert!(outcome.notifications.is_empty());
         assert_eq!(
             store.get_thread_watch(&watch.id).unwrap().unwrap().status,
@@ -1738,7 +2182,7 @@ mod rule_writeback_tests {
         let mut reply = new_inbox_message(&store, &account, &folder, "colleague@corp.example");
         reply.message.thread_id = Some("thread-2".into());
         reply.signals.bulk = true;
-        process_flush_window(&store, &search, None, vec![reply], &mut Vec::new());
+        process_flush_window(&store, &search, None, vec![reply]);
         assert_eq!(
             store.get_thread_watch(&watch.id).unwrap().unwrap().status,
             "done"

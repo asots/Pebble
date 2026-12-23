@@ -441,7 +441,7 @@ fn finish_setup(
         });
     }
 
-    // Decide whether to rebuild the search index, and do it in the
+    // Decide whether to repair or rebuild the search index, and do it in the
     // background so startup never waits on the DB count query. The
     // task itself performs the consistency check (comparing the
     // index doc count to the live DB row count) — the main thread
@@ -464,42 +464,20 @@ fn finish_setup(
             ),
         }
 
-        // 2. Full rebuild if schema changed or counts diverge.
-        let needs_rebuild = if search_needs_reindex {
-            tracing::info!("Search index schema changed, rebuild required");
-            true
-        } else {
-            let idx_count = search_for_reindex.doc_count();
-            let db_count = store_for_reindex.count_all_messages().unwrap_or(0);
-            if idx_count == 0 && db_count > 0 {
-                tracing::info!(
-                    "Search index empty but DB has {db_count} messages, rebuild required"
-                );
-                true
-            } else if idx_count > 0 && idx_count != db_count {
-                tracing::warn!(
-                    "SQLite/Tantivy count mismatch (db={db_count}, index={idx_count}), rebuilding"
-                );
-                true
-            } else {
-                false
+        // 2. Repair the difference if counts diverge; rebuild when the schema
+        //    changed, the index is empty or most of it differs.
+        use commands::indexing::IndexRepair;
+        match commands::indexing::repair_index(
+            &store_for_reindex,
+            &search_for_reindex,
+            search_needs_reindex,
+        ) {
+            Ok(IndexRepair::UpToDate) => {}
+            Ok(IndexRepair::Repaired(n) | IndexRepair::Rebuilt(n)) => {
+                tracing::info!("Search index brought up to date: {n} messages processed");
+                let _ = app_for_reindex.emit("search:reindex-complete", n);
             }
-        };
-
-        if needs_rebuild {
-            tracing::info!("Starting background search index rebuild...");
-            match commands::indexing::do_reindex(&store_for_reindex, &search_for_reindex) {
-                Ok(n) => {
-                    tracing::info!("Background reindex complete: {n} messages indexed");
-                    if let Err(error) = store_for_reindex.clear_all_search_pending() {
-                        tracing::warn!(
-                            "Search rebuild committed but recovery markers could not be cleared: {error}"
-                        );
-                    }
-                    let _ = app_for_reindex.emit("search:reindex-complete", n);
-                }
-                Err(e) => tracing::error!("Background reindex failed: {e}"),
-            }
+            Err(e) => tracing::error!("Background reindex failed: {e}"),
         }
     });
 

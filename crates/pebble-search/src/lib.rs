@@ -8,9 +8,11 @@ use pebble_core::traits::SearchHit;
 use pebble_core::{Message, PebbleError, Result};
 use tantivy::collector::TopDocs;
 use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, RangeQuery, TermQuery};
-use tantivy::schema::Schema;
 use tantivy::schema::Value;
-use tantivy::{DateTime, Index, IndexWriter, ReloadPolicy, TantivyDocument, Term};
+use tantivy::schema::{IndexRecordOption, Schema};
+use tantivy::{
+    DateTime, DocSet, Index, IndexWriter, ReloadPolicy, TantivyDocument, Term, TERMINATED,
+};
 
 use schema::{build_schema, SearchSchema};
 
@@ -235,6 +237,36 @@ impl TantivySearch {
     pub fn doc_count(&self) -> u64 {
         let searcher = self.reader.searcher();
         searcher.num_docs()
+    }
+
+    /// The message id of every live document (a message indexed twice is
+    /// listed twice), read from the id terms without loading documents.
+    pub fn indexed_message_ids(&self) -> Result<Vec<String>> {
+        let failed = |e: String| PebbleError::Internal(format!("Failed to list index ids: {e}"));
+        let searcher = self.reader.searcher();
+        let mut ids = Vec::with_capacity(searcher.num_docs() as usize);
+        for segment in searcher.segment_readers() {
+            let inverted = segment
+                .inverted_index(self.schema.message_id)
+                .map_err(|e| failed(e.to_string()))?;
+            let mut terms = inverted
+                .terms()
+                .stream()
+                .map_err(|e| failed(e.to_string()))?;
+            while let Some((term, info)) = terms.next() {
+                let id = std::str::from_utf8(term).map_err(|e| failed(e.to_string()))?;
+                let mut postings = inverted
+                    .read_postings_from_terminfo(info, IndexRecordOption::Basic)
+                    .map_err(|e| failed(e.to_string()))?;
+                while postings.doc() != TERMINATED {
+                    if !segment.is_deleted(postings.doc()) {
+                        ids.push(id.to_string());
+                    }
+                    postings.advance();
+                }
+            }
+        }
+        Ok(ids)
     }
 
     pub fn index_message(&self, msg: &Message, folder_ids: &[String]) -> Result<()> {
@@ -1041,6 +1073,27 @@ mod tests {
             inbox_hits.is_empty(),
             "expected old folder mapping to be replaced"
         );
+    }
+
+    #[test]
+    fn indexed_ids_list_live_documents_only() {
+        let engine = TantivySearch::open_in_memory().unwrap();
+        let folder = ["inbox".to_string()];
+        for id in ["a", "b", "c"] {
+            let msg = make_test_message(id, "Subject", "body", "sender@example.com");
+            engine.index_message(&msg, &folder).unwrap();
+        }
+        engine.commit().unwrap();
+        // A replaced document in a newer segment, and a removed one.
+        let msg = make_test_message("a", "Again", "body", "sender@example.com");
+        engine.index_message(&msg, &folder).unwrap();
+        engine.remove_message("b").unwrap();
+        engine.commit().unwrap();
+
+        let mut ids = engine.indexed_message_ids().unwrap();
+        ids.sort();
+        assert_eq!(ids, ["a", "c"]);
+        assert_eq!(engine.doc_count(), 2);
     }
 
     #[test]
