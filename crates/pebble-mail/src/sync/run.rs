@@ -4,6 +4,7 @@ impl SyncWorker {
     pub(super) fn spawn_idle_watcher(
         account_id: String,
         idle_provider: Arc<ImapMailProvider>,
+        connection_permit: tokio::sync::OwnedSemaphorePermit,
         inbox_remote_id: String,
         configured_idle_wait_secs: u64,
         mut stop_rx: watch::Receiver<bool>,
@@ -103,6 +104,7 @@ impl SyncWorker {
             }
 
             let _ = idle_provider.disconnect().await;
+            drop(connection_permit);
             info!("IMAP IDLE watcher stopped for account {account_id}");
         })
     }
@@ -123,10 +125,12 @@ impl SyncWorker {
         // the account unsynced until the window was focused again, so mail
         // that arrived meanwhile never notified (#152). A rejected login,
         // or a one-shot sync, still ends the worker here.
+        let body_filler = self.spawn_body_filler().await;
         let mut connect_backoff = SyncBackoff::new();
         let startup = connect_until_ready(
             || self.provider.connect(),
             |error| {
+                self.bodies.set_phase(WorkerPhase::Offline);
                 error!(
                     "Failed to connect for account {}: {}",
                     self.base.account_id, error
@@ -158,6 +162,7 @@ impl SyncWorker {
             }
         }
 
+        self.bodies.set_phase(WorkerPhase::InitialSync);
         self.base.emit_sync_started("initial");
         let initial_sync_succeeded = match self.initial_sync().await {
             Ok(()) => {
@@ -179,9 +184,14 @@ impl SyncWorker {
 
         if config.manual_only() {
             info!("Manual sync completed for account {}", self.base.account_id);
+            self.finish_bodies(&mut stop_rx, &mut trigger_rx).await;
+            drop(body_filler);
             let _ = self.provider.disconnect().await;
+            let _ = self.idle_provider.disconnect().await;
             return;
         }
+
+        self.bodies.set_phase(WorkerPhase::Running);
 
         let poll_policy = imap_poll_policy(&config);
         let reconcile_interval = tokio::time::Duration::from_secs(config.reconcile_interval_secs);
@@ -234,6 +244,20 @@ impl SyncWorker {
         let mut backoff = SyncBackoff::new();
         let (idle_trigger_tx, mut idle_trigger_rx) = mpsc::unbounded_channel();
         let mut idle_watcher = None;
+        // The Inbox to watch once the body filler is done with the account's
+        // second connection. Until then the inbox check runs on its own.
+        let mut idle_waiting_for: Option<String> = None;
+        let start_idle = |inbox_remote_id: String, permit, trigger_tx| {
+            Self::spawn_idle_watcher(
+                self.base.account_id.clone(),
+                Arc::clone(&self.idle_provider),
+                permit,
+                inbox_remote_id,
+                config.poll_interval_secs,
+                self.stop_rx.clone(),
+                trigger_tx,
+            )
+        };
 
         if supports_idle {
             match self.base.store.list_folders(&self.base.account_id) {
@@ -242,14 +266,16 @@ impl SyncWorker {
                         .iter()
                         .find(|f| f.role == Some(pebble_core::FolderRole::Inbox))
                     {
-                        idle_watcher = Some(Self::spawn_idle_watcher(
-                            self.base.account_id.clone(),
-                            Arc::clone(&self.idle_provider),
-                            inbox.remote_id.clone(),
-                            config.poll_interval_secs,
-                            self.stop_rx.clone(),
-                            idle_trigger_tx.clone(),
-                        ));
+                        match Arc::clone(&self.bodies.second_connection).try_acquire_owned() {
+                            Ok(permit) => {
+                                idle_watcher = Some(start_idle(
+                                    inbox.remote_id.clone(),
+                                    permit,
+                                    idle_trigger_tx.clone(),
+                                ));
+                            }
+                            Err(_) => idle_waiting_for = Some(inbox.remote_id.clone()),
+                        }
                     } else {
                         warn!(
                             "IMAP IDLE supported for account {}, but no Inbox folder was available; using polling",
@@ -265,7 +291,7 @@ impl SyncWorker {
                 }
             }
         }
-        drop(idle_trigger_tx);
+        let mut idle_trigger_tx = idle_waiting_for.is_some().then_some(idle_trigger_tx);
         let mut idle_watcher_active = idle_watcher.is_some();
         // The inbox check below also runs while IDLE is active, less often:
         // a server that accepts IDLE but never reports new mail, or an IDLE
@@ -397,6 +423,18 @@ impl SyncWorker {
                         }
                     }
                 }
+                Ok(permit) = Arc::clone(&self.bodies.second_connection).acquire_owned(),
+                    if idle_waiting_for.is_some() =>
+                {
+                    if let (Some(inbox), Some(trigger_tx)) =
+                        (idle_waiting_for.take(), idle_trigger_tx.take())
+                    {
+                        idle_watcher = Some(start_idle(inbox, permit, trigger_tx));
+                        idle_watcher_active = true;
+                        // From here on the check is only a safety net.
+                        inbox_check_at = None;
+                    }
+                }
                 trigger = idle_trigger_rx.recv(), if idle_watcher_active => {
                     match trigger {
                         Some(ImapWorkerTrigger::ProviderPush) => {
@@ -524,8 +562,38 @@ impl SyncWorker {
         if let Some(handle) = idle_watcher.take() {
             handle.abort();
         }
+        drop(body_filler);
         let _ = self.provider.disconnect().await;
         let _ = self.idle_provider.disconnect().await;
+    }
+
+    /// Before a one-shot worker ends: download the bodies of the messages it
+    /// listed. A refresh asked for meanwhile is done here, since no other
+    /// worker starts for the account while this one runs.
+    async fn finish_bodies(
+        &self,
+        stop_rx: &mut watch::Receiver<bool>,
+        trigger_rx: &mut Option<mpsc::UnboundedReceiver<SyncTrigger>>,
+    ) {
+        let drained = self.bodies.drained();
+        tokio::pin!(drained);
+        loop {
+            tokio::select! {
+                () = &mut drained => return,
+                Ok(()) = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        return;
+                    }
+                }
+                trigger = recv_sync_trigger(trigger_rx) => match trigger {
+                    Some(SyncTrigger::Manual) => {
+                        self.full_sync_pass("manual").await;
+                    }
+                    Some(_) => {}
+                    None => *trigger_rx = None,
+                },
+            }
+        }
     }
 
     /// One full pass, reported as a single sync phase: new mail in every

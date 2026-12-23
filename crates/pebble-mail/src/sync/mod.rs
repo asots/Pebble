@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -70,6 +71,7 @@ use crate::thread::{
 };
 
 mod attachments;
+mod bodies;
 #[cfg(test)]
 mod fake_imap_tests;
 mod fetch;
@@ -82,6 +84,8 @@ mod store_batch;
 mod tests;
 
 pub(crate) use attachments::*;
+pub use bodies::BodyRequests;
+use bodies::*;
 use imap_cursor::*;
 pub(crate) use store_batch::*;
 
@@ -270,6 +274,7 @@ pub(crate) async fn recv_sync_trigger(
 }
 
 /// Common fields shared by all sync workers.
+#[derive(Clone)]
 pub(crate) struct SyncWorkerBase {
     pub(crate) account_id: String,
     pub(crate) store: Arc<Store>,
@@ -427,8 +432,12 @@ impl SyncWorkerBase {
 pub struct SyncWorker {
     pub(crate) base: SyncWorkerBase,
     provider: Arc<ImapMailProvider>,
+    /// The account's second connection: IDLE, or before that the body filler.
     idle_provider: Arc<ImapMailProvider>,
     stop_rx: watch::Receiver<bool>,
+    /// List a mailbox from headers before downloading bodies.
+    header_first: Arc<AtomicBool>,
+    bodies: BodyQueue,
 }
 
 impl SyncWorker {
@@ -455,7 +464,22 @@ impl SyncWorker {
             provider,
             idle_provider,
             stop_rx,
+            header_first: Arc::new(AtomicBool::new(false)),
+            bodies: BodyQueue::new(),
         }
+    }
+
+    /// Follow a setting that may change while the worker runs: whether the
+    /// history of a folder is first listed from headers, with the bodies
+    /// downloaded afterwards. Off unless set.
+    pub fn with_header_first(mut self, setting: Arc<AtomicBool>) -> Self {
+        self.header_first = setting;
+        self
+    }
+
+    /// Asks this worker for the body of a message that was listed without.
+    pub fn body_requests(&self) -> BodyRequests {
+        self.bodies.requests()
     }
 
     /// Set the error channel for emitting structured sync errors.

@@ -9,6 +9,7 @@ use std::sync::Mutex as StdMutex;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
+mod header_first;
 mod undelivered;
 
 /// One message in the fake mailbox.
@@ -49,6 +50,19 @@ struct FakeMailbox {
     cut_bodies_after: Option<usize>,
     /// Another client expunges this message right after it was sized.
     expunge_after_sizing: Option<u32>,
+    /// Mailboxes besides the Inbox, by name. They are not listed.
+    others: HashMap<String, Vec<FakeMessage>>,
+    /// Reject the login of any further connection.
+    max_connections: Option<usize>,
+    connections: usize,
+    most_connections: usize,
+    /// Answer body FETCHes only while this has permits; each one takes one.
+    body_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// Delay before the reply to every command.
+    round_trip: Duration,
+    /// Shared by all connections.
+    bytes_per_second: Option<u64>,
+    link_busy_until: Option<tokio::time::Instant>,
 }
 
 impl FakeMailbox {
@@ -220,6 +234,21 @@ fn respond(mailbox: &mut FakeMailbox, command: &str) -> Vec<u8> {
                 );
                 out.extend_from_slice(&message.raw);
                 out.extend_from_slice(b")\r\n");
+            } else if let Some(fields) = upper.split("HEADER.FIELDS (").nth(1) {
+                let fields = fields.split(')').next().unwrap_or("");
+                let header = header_fields(&message.raw, fields);
+                out.extend_from_slice(
+                    format!(
+                        "* {seq} FETCH (UID {} FLAGS {} RFC822.SIZE {} BODY[HEADER.FIELDS ({fields})] {{{}}}\r\n",
+                        message.uid,
+                        flags(message),
+                        message.raw.len(),
+                        header.len()
+                    )
+                    .as_bytes(),
+                );
+                out.extend_from_slice(&header);
+                out.extend_from_slice(b")\r\n");
             } else if upper.contains("BODY.PEEK[HEADER]") {
                 let header_end = message
                     .raw
@@ -295,6 +324,71 @@ fn respond(mailbox: &mut FakeMailbox, command: &str) -> Vec<u8> {
     out
 }
 
+/// The header lines named in `fields`, with their continuations.
+fn header_fields(raw: &[u8], fields: &str) -> Vec<u8> {
+    let text = String::from_utf8_lossy(raw);
+    let mut out = String::new();
+    let mut keep = false;
+    for line in text.split_inclusive("\r\n") {
+        if line == "\r\n" {
+            break;
+        }
+        if !line.starts_with([' ', '\t']) {
+            let name = line.split(':').next().unwrap_or("");
+            keep = fields
+                .split(' ')
+                .any(|field| field.eq_ignore_ascii_case(name));
+        }
+        if keep {
+            out.push_str(line);
+        }
+    }
+    out.push_str("\r\n");
+    out.into_bytes()
+}
+
+/// Counts a connection until it ends.
+struct Connection(Shared);
+
+impl Connection {
+    fn open(mailbox: &Shared) -> Self {
+        let mut state = mailbox.lock().unwrap();
+        state.connections += 1;
+        state.most_connections = state.most_connections.max(state.connections);
+        Self(Arc::clone(mailbox))
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().connections -= 1;
+    }
+}
+
+/// Write `bytes` at the speed of the simulated link.
+async fn write_paced(
+    write: &mut tokio::net::tcp::OwnedWriteHalf,
+    mailbox: &Shared,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let Some(speed) = mailbox.lock().unwrap().bytes_per_second else {
+        return write.write_all(bytes).await;
+    };
+    for chunk in bytes.chunks(32 * 1024) {
+        let sent_at = {
+            let mut mailbox = mailbox.lock().unwrap();
+            let now = tokio::time::Instant::now();
+            let start = mailbox.link_busy_until.map_or(now, |until| until.max(now));
+            let sent_at = start + Duration::from_secs_f64(chunk.len() as f64 / speed as f64);
+            mailbox.link_busy_until = Some(sent_at);
+            sent_at
+        };
+        tokio::time::sleep_until(sent_at).await;
+        write.write_all(chunk).await?;
+    }
+    Ok(())
+}
+
 /// Whether a body FETCH includes a message the server cannot read.
 fn asks_for_broken(mailbox: &FakeMailbox, upper: &str) -> bool {
     let mut words = upper.split_whitespace();
@@ -323,7 +417,9 @@ async fn serve(listener: TcpListener, mailbox: Shared) {
             return;
         };
         let mailbox = Arc::clone(&mailbox);
+        let connection = Connection::open(&mailbox);
         tokio::spawn(async move {
+            let _connection = connection;
             let (read, mut write) = stream.into_split();
             let mut reader = BufReader::new(read);
             if write
@@ -334,6 +430,7 @@ async fn serve(listener: TcpListener, mailbox: Shared) {
                 return;
             }
             let mut buf = String::new();
+            let mut selected = String::from("INBOX");
             loop {
                 buf.clear();
                 match reader.read_line(&mut buf).await {
@@ -357,6 +454,49 @@ async fn serve(listener: TcpListener, mailbox: Shared) {
                     continue;
                 };
                 let upper = command.to_ascii_uppercase();
+                let round_trip = mailbox.lock().unwrap().round_trip;
+                if !round_trip.is_zero() {
+                    tokio::time::sleep(round_trip).await;
+                }
+                if upper.starts_with("LOGIN") {
+                    let accepted = {
+                        let mailbox = mailbox.lock().unwrap();
+                        mailbox
+                            .max_connections
+                            .is_none_or(|max| mailbox.connections <= max)
+                    };
+                    if !accepted {
+                        mailbox.lock().unwrap().commands.push(command.to_string());
+                        let _ = write
+                            .write_all(format!("{tag} NO too many connections\r\n").as_bytes())
+                            .await;
+                        continue;
+                    }
+                }
+                if upper.starts_with("SELECT") {
+                    selected = command["SELECT".len()..]
+                        .trim()
+                        .trim_matches('"')
+                        .to_string();
+                }
+                let body_gate = mailbox
+                    .lock()
+                    .unwrap()
+                    .body_gate
+                    .clone()
+                    .filter(|_| upper.contains("BODY.PEEK[]"));
+                if let Some(gate) = body_gate {
+                    mailbox
+                        .lock()
+                        .unwrap()
+                        .commands
+                        .push(format!("waiting: {command}"));
+                    tokio::select! {
+                        permit = gate.acquire_owned() => permit.unwrap().forget(),
+                        // The client sends nothing more, so it hung up.
+                        _ = reader.fill_buf() => return,
+                    }
+                }
                 if upper == "IDLE" {
                     mailbox.lock().unwrap().commands.push(command.to_string());
                     if write.write_all(b"+ idling\r\n").await.is_err() {
@@ -378,7 +518,16 @@ async fn serve(listener: TcpListener, mailbox: Shared) {
                 let (hang_up, refuse, broken, cut_after, response) = {
                     let mut mailbox = mailbox.lock().unwrap();
                     mailbox.commands.push(command.to_string());
-                    let response = respond(&mut mailbox, command);
+                    let response = if selected == "INBOX" {
+                        respond(&mut mailbox, command)
+                    } else {
+                        let other = mailbox.others.remove(&selected).unwrap_or_default();
+                        let inbox = std::mem::replace(&mut mailbox.messages, other);
+                        let response = respond(&mut mailbox, command);
+                        let other = std::mem::replace(&mut mailbox.messages, inbox);
+                        mailbox.others.insert(selected.clone(), other);
+                        response
+                    };
                     let bodies = upper.contains("BODY.PEEK[]");
                     let broken = bodies && asks_for_broken(&mailbox, &upper);
                     let cut_after = mailbox.cut_bodies_after.filter(|_| bodies);
@@ -419,7 +568,7 @@ async fn serve(listener: TcpListener, mailbox: Shared) {
                         .await;
                     return;
                 }
-                let _ = write.write_all(&response).await;
+                let _ = write_paced(&mut write, &mailbox, &response).await;
                 if broken {
                     let _ = write
                         .write_all(format!("{tag} NO message cannot be read\r\n").as_bytes())
@@ -455,7 +604,11 @@ async fn start_fake_imap(mailbox: Shared) -> u16 {
 }
 
 fn harness_store() -> Arc<Store> {
-    let store = Arc::new(Store::open_in_memory().unwrap());
+    with_account(Store::open_in_memory().unwrap())
+}
+
+fn with_account(store: Store) -> Arc<Store> {
+    let store = Arc::new(store);
     let now = now_timestamp();
     store
         .insert_account(&Account {

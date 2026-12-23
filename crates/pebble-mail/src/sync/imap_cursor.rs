@@ -379,6 +379,9 @@ pub(super) fn local_uids(
 
 /// Page size used when backfilling a folder's full history.
 pub(super) const HISTORY_PAGE_SIZE: u32 = 200;
+/// The first page when listing headers first: about what a list shows, so it
+/// is there after one short reply.
+pub(super) const FIRST_HEADER_PAGE_SIZE: usize = 50;
 
 /// Inclusive sequence-number ranges covering a mailbox from newest to
 /// oldest, each at most `page_size` messages long. `exists == 0` yields no

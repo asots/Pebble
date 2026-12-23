@@ -204,7 +204,7 @@ impl ImapProvider {
         mailbox: &str,
         uids: &[u32],
     ) -> Result<Vec<(u32, Vec<u8>)>> {
-        self.fetch_uid_sections(mailbox, uids, UidSection::Body, true)
+        self.fetch_uid_sections(mailbox, uids, UidSection::Body, true, true)
             .await
     }
 
@@ -217,7 +217,20 @@ impl ImapProvider {
         mailbox: &str,
         uids: &[u32],
     ) -> Result<Vec<(u32, Vec<u8>)>> {
-        self.fetch_uid_sections(mailbox, uids, UidSection::Body, false)
+        self.fetch_uid_sections(mailbox, uids, UidSection::Body, true, false)
+            .await
+    }
+
+    /// [`Self::fetch_bodies_by_uids`] on a session that already has `mailbox`
+    /// selected, which saves a round trip per batch. Only for a caller that
+    /// is the sole user of this connection and issued its last command for
+    /// the same mailbox.
+    pub(crate) async fn fetch_bodies_of_selected(
+        &self,
+        mailbox: &str,
+        uids: &[u32],
+    ) -> Result<Vec<(u32, Vec<u8>)>> {
+        self.fetch_uid_sections(mailbox, uids, UidSection::Body, false, false)
             .await
     }
 
@@ -228,7 +241,7 @@ impl ImapProvider {
         mailbox: &str,
         uids: &[u32],
     ) -> Result<Vec<(u32, Vec<u8>)>> {
-        self.fetch_uid_sections(mailbox, uids, UidSection::Header, false)
+        self.fetch_uid_sections(mailbox, uids, UidSection::Header, true, false)
             .await
     }
 
@@ -237,6 +250,7 @@ impl ImapProvider {
         mailbox: &str,
         uids: &[u32],
         section: UidSection,
+        select: bool,
         strict: bool,
     ) -> Result<Vec<(u32, Vec<u8>)>> {
         if uids.is_empty() {
@@ -250,7 +264,9 @@ impl ImapProvider {
         let sess = guard
             .as_mut()
             .ok_or_else(|| PebbleError::Network("Not connected".to_string()))?;
-        let _ = select_mailbox(sess, mailbox).await?;
+        if select {
+            select_mailbox(sess, mailbox).await?;
+        }
         let requested: HashSet<_> = uids.iter().copied().collect();
         let mut fetched = Vec::with_capacity(requested.len());
         let mut fetched_uids = HashSet::with_capacity(requested.len());
@@ -308,6 +324,49 @@ impl ImapProvider {
             .fetch_uid_info(mailbox, uids, "(UID RFC822.SIZE)")
             .await?;
         Ok(info.iter().map(|info| (info.uid, info.size)).collect())
+    }
+
+    /// Everything needed to list `uids` before their bodies are downloaded:
+    /// size, flags and the headers in [`LISTED_HEADER_FIELDS`]. Messages the
+    /// server did not return all of are omitted.
+    pub(crate) async fn fetch_listing(
+        &self,
+        mailbox: &str,
+        uids: &[u32],
+    ) -> Result<Vec<(ImapMessageInfo, Vec<u8>)>> {
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query =
+            format!("(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS ({LISTED_HEADER_FIELDS})])");
+        let requested: HashSet<u32> = uids.iter().copied().collect();
+        let mut guard = self.session.lock().await;
+        let sess = guard
+            .as_mut()
+            .ok_or_else(|| PebbleError::Network("Not connected".to_string()))?;
+        select_mailbox(sess, mailbox).await?;
+        let mut listed = Vec::with_capacity(uids.len());
+        for uid_set in compress_uid_set(uids) {
+            let reply =
+                Self::uid_fetch_collect(sess, &uid_set, &query, "UID FETCH HEADERS").await?;
+            for fetch in reply.messages {
+                let (Some(uid), Some(size), Some(header)) = (fetch.uid, fetch.size, fetch.header)
+                else {
+                    continue;
+                };
+                if !requested.contains(&uid) {
+                    continue;
+                }
+                let info = ImapMessageInfo {
+                    uid,
+                    size,
+                    is_read: fetch.is_read,
+                    is_starred: fetch.is_starred,
+                };
+                listed.push((info, header));
+            }
+        }
+        Ok(listed)
     }
 
     async fn fetch_uid_info(

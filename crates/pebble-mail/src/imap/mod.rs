@@ -233,6 +233,11 @@ pub const MAX_IMAP_MESSAGE_BYTES: u32 = 50 * 1024 * 1024;
 pub(crate) const IMAP_BODY_BATCH_MAX_MESSAGES: usize = 50;
 pub(crate) const IMAP_BODY_BATCH_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
+/// The headers a message is listed and threaded by. The others are only
+/// needed with the body, and are often ten times as long.
+pub(crate) const LISTED_HEADER_FIELDS: &str =
+    "DATE SUBJECT FROM TO CC BCC MESSAGE-ID IN-REPLY-TO REFERENCES";
+
 /// Compress UIDs into IMAP sequence-set syntax (`1:5,7,9:12`), split into
 /// chunks whose textual length never exceeds [`MAX_UID_SET_CHARS`].
 /// Input order and duplicates do not matter; UID 0 (invalid) is dropped.
