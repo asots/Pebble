@@ -1,4 +1,4 @@
-use pebble_core::{Attachment, Message, MessageSummary, PebbleError, Result};
+use pebble_core::{Attachment, BodyState, Message, MessageSummary, PebbleError, Result};
 use rusqlite::{params, OptionalExtension, Row};
 use std::collections::{HashMap, HashSet};
 
@@ -6,6 +6,7 @@ use crate::pending_ops::PendingMailOpStatus;
 use crate::{Store, SQL_IN_CHUNK_SIZE};
 
 mod batch;
+mod bodies;
 mod changes;
 mod mutate;
 mod query;
@@ -13,6 +14,8 @@ mod remote;
 
 #[cfg(test)]
 mod batch_tests;
+#[cfg(test)]
+mod bodies_tests;
 #[cfg(test)]
 mod list_perf_tests;
 #[cfg(test)]
@@ -27,6 +30,7 @@ mod tombstone_tests;
 mod unread_thread_tests;
 
 pub use batch::{MessageBatchObserver, MessageWrite};
+pub use bodies::{BodyWrite, PendingBody};
 
 pub type FolderRemoteMessageState = (String, String, bool, bool, i64);
 
@@ -51,7 +55,8 @@ pub struct ImapFolderReconcileResult {
 /// 10=from_name, 11=to_list, 12=cc_list, 13=bcc_list,
 /// 14=body_text, 15=body_html_raw,
 /// 16=has_attachments, 17=is_read, 18=is_starred, 19=is_draft,
-/// 20=date, 21=remote_version, 22=is_deleted, 23=deleted_at, 24=created_at, 25=updated_at
+/// 20=date, 21=remote_version, 22=is_deleted, 23=deleted_at, 24=created_at, 25=updated_at,
+/// 26=body_state
 fn row_to_message(row: &Row) -> rusqlite::Result<Message> {
     row_to_message_at(row, 0)
 }
@@ -85,6 +90,7 @@ fn row_to_message_at(row: &Row, base: usize) -> rusqlite::Result<Message> {
         body_text: row.get(base + 14)?,
         body_html_raw: row.get(base + 15)?,
         has_attachments: has_attachments != 0,
+        body_state: BodyState::from_db(row.get_ref(base + 26)?.as_str()?),
         is_read: is_read != 0,
         is_starred: is_starred != 0,
         is_draft: is_draft != 0,
@@ -105,7 +111,8 @@ const MSG_SELECT: &str = "m.id, m.account_id, m.remote_id, m.message_id_header, 
      m.from_name, m.to_list, m.cc_list, m.bcc_list, \
      COALESCE(b.body_text, ''), COALESCE(b.body_html_raw, ''), \
      m.has_attachments, m.is_read, m.is_starred, m.is_draft, \
-     m.date, m.remote_version, m.is_deleted, m.deleted_at, m.created_at, m.updated_at";
+     m.date, m.remote_version, m.is_deleted, m.deleted_at, m.created_at, m.updated_at, \
+     m.body_state";
 
 /// FROM clause matching [`MSG_SELECT`].
 const MSG_FROM: &str = "messages m LEFT JOIN message_bodies b ON b.message_id = m.id";
@@ -211,7 +218,8 @@ fn upsert_message_with_conn(conn: &rusqlite::Connection, msg: &Message) -> Resul
            is_deleted = ?21,
            deleted_at = ?22,
            created_at = ?23,
-           updated_at = ?24
+           updated_at = ?24,
+           body_state = ?25
          WHERE id = ?1",
         )?
         .execute(params![
@@ -239,12 +247,17 @@ fn upsert_message_with_conn(conn: &rusqlite::Connection, msg: &Message) -> Resul
             msg.deleted_at,
             msg.created_at,
             msg.updated_at,
+            msg.body_state.as_str(),
         ])?;
     if updated == 0 {
         insert_message_row(conn, msg, &to_json, &cc_json, &bcc_json)?;
     } else {
         write_message_body(conn, msg)?;
         record_correspondents(conn, msg)?;
+        if msg.body_state.is_complete() {
+            conn.prepare_cached("DELETE FROM pending_bodies WHERE message_id = ?1")?
+                .execute(params![msg.id])?;
+        }
     }
     Ok(())
 }
@@ -262,9 +275,9 @@ fn insert_message_row(
          references_header, thread_id, subject, snippet, from_address, from_name,
          to_list, cc_list, bcc_list,
          has_attachments, is_read, is_starred, is_draft,
-         date, remote_version, is_deleted, deleted_at, created_at, updated_at)
+         date, remote_version, is_deleted, deleted_at, created_at, updated_at, body_state)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-                 ?19, ?20, ?21, ?22, ?23, ?24)",
+                 ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
     )?
     .execute(params![
         msg.id,
@@ -291,6 +304,7 @@ fn insert_message_row(
         msg.deleted_at,
         msg.created_at,
         msg.updated_at,
+        msg.body_state.as_str(),
     ])?;
     write_message_body(conn, msg)?;
     record_correspondents(conn, msg)?;
@@ -298,13 +312,22 @@ fn insert_message_row(
 }
 
 fn write_message_body(conn: &rusqlite::Connection, msg: &Message) -> Result<()> {
+    write_body_text(conn, &msg.id, &msg.body_text, &msg.body_html_raw)
+}
+
+fn write_body_text(
+    conn: &rusqlite::Connection,
+    message_id: &str,
+    body_text: &str,
+    body_html_raw: &str,
+) -> Result<()> {
     conn.prepare_cached(
         "INSERT INTO message_bodies (message_id, body_text, body_html_raw) VALUES (?1, ?2, ?3)
          ON CONFLICT(message_id) DO UPDATE SET
              body_text = excluded.body_text,
              body_html_raw = excluded.body_html_raw",
     )?
-    .execute(params![msg.id, msg.body_text, msg.body_html_raw])?;
+    .execute(params![message_id, body_text, body_html_raw])?;
     Ok(())
 }
 

@@ -62,6 +62,7 @@ fn put(
         body_text: format!("{subject} body"),
         body_html_raw: String::new(),
         has_attachments: false,
+        body_state: pebble_core::BodyState::Complete,
         is_read: read,
         is_starred: false,
         is_draft: false,

@@ -57,6 +57,7 @@ fn message(id: String, account_id: &str, thread: Option<String>, date: i64) -> M
         body_text: "x".repeat(6000),
         body_html_raw: String::new(),
         has_attachments: false,
+        body_state: pebble_core::BodyState::Complete,
         is_read: date % 3 == 0,
         is_starred: false,
         is_draft: false,

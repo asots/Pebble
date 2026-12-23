@@ -374,6 +374,7 @@ mod tests {
             body_text: "This is a test email.".to_string(),
             body_html_raw: "<p>This is a test email.</p>".to_string(),
             has_attachments: false,
+            body_state: pebble_core::BodyState::Complete,
             is_read: false,
             is_starred: false,
             is_draft: false,

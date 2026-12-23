@@ -7,6 +7,9 @@ pub struct MessageWrite {
     pub message: Message,
     pub folder_ids: Vec<String>,
     pub attachments: Vec<Attachment>,
+    /// Size of the whole message on the server, kept until its body is
+    /// downloaded. Only used when `message.body_state` is not complete.
+    pub remote_size: u32,
 }
 
 /// Follows a batch while it is written, so that a message can depend on the
@@ -43,7 +46,14 @@ pub(super) fn replace_message_rows(
     for folder_id in folder_ids {
         insert_folder.execute(params![msg.id, folder_id])?;
     }
+    insert_attachment_rows(conn, &msg.id, attachments)
+}
 
+pub(super) fn insert_attachment_rows(
+    conn: &rusqlite::Connection,
+    message_id: &str,
+    attachments: &[Attachment],
+) -> Result<()> {
     if attachments.is_empty() {
         return Ok(());
     }
@@ -54,7 +64,7 @@ pub(super) fn replace_message_rows(
     for attachment in attachments {
         insert_attachment.execute(params![
             attachment.id,
-            msg.id,
+            message_id,
             attachment.filename,
             attachment.mime_type,
             attachment.size,
@@ -97,7 +107,8 @@ impl Store {
                     &write.message,
                     &write.folder_ids,
                     &write.attachments,
-                );
+                )
+                .and_then(|()| bodies::queue_pending_body(&tx, write));
                 if let Err(error) = result {
                     // Errors such as a full disk make SQLite roll back the
                     // whole transaction. Going on would then write in

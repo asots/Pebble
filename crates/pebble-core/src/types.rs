@@ -109,6 +109,42 @@ pub enum FolderRole {
     Spam,
 }
 
+/// Whether a message's content is stored. Anything but `Complete` has an
+/// empty body, snippet and attachment list that must not be taken for what
+/// the message says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyState {
+    #[default]
+    Complete,
+    /// Listed from its headers; the content is still to be downloaded.
+    HeaderOnly,
+    /// Like `HeaderOnly`, but downloading the content keeps failing.
+    Failed,
+}
+
+impl BodyState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::HeaderOnly => "header_only",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "header_only" => Self::HeaderOnly,
+            "failed" => Self::Failed,
+            _ => Self::Complete,
+        }
+    }
+
+    pub fn is_complete(self) -> bool {
+        self == Self::Complete
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct Message {
     pub id: String,
@@ -128,6 +164,8 @@ pub struct Message {
     pub body_text: String,
     pub body_html_raw: String,
     pub has_attachments: bool,
+    #[serde(default)]
+    pub body_state: BodyState,
     pub is_read: bool,
     pub is_starred: bool,
     pub is_draft: bool,

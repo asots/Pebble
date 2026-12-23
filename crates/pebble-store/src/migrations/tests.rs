@@ -1689,3 +1689,37 @@ fn v29_adds_list_indexes_and_replaces_the_unordered_starred_index() {
         ["idx_messages_starred_date", "idx_mf_folder_unread_thread"]
     );
 }
+
+#[test]
+fn v30_marks_stored_messages_complete_and_cascades_pending_bodies() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    run_migrations_up_to(&conn, 29).unwrap();
+    assert_eq!(get_schema_version(&conn), 29);
+    conn.execute_batch(
+        "INSERT INTO accounts (id, email, display_name, provider, created_at, updated_at)
+             VALUES ('a', 'a@example.com', 'a', 'imap', 1, 1);
+         INSERT INTO messages (id, account_id, remote_id, date, created_at, updated_at)
+             VALUES ('m', 'a', '1', 1, 1, 1);",
+    )
+    .unwrap();
+    run_migrations(&conn).unwrap();
+    assert_eq!(get_schema_version(&conn), CURRENT_VERSION);
+    let state: String = conn
+        .query_row("SELECT body_state FROM messages WHERE id = 'm'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(state, "complete");
+    conn.execute_batch(
+        "INSERT INTO pending_bodies (message_id, folder_id, uid) VALUES ('m', 'f', 1);
+         DELETE FROM messages WHERE id = 'm';",
+    )
+    .unwrap();
+    let left: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pending_bodies", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
+    // Running the step again on a migrated database changes nothing.
+    v30::apply_v30(&conn).unwrap();
+}

@@ -580,6 +580,7 @@ impl SyncWorker {
                     body_text: parsed.body_text.clone(),
                     body_html_raw: parsed.body_html.clone(),
                     has_attachments: parsed.has_attachments,
+                    body_state: pebble_core::BodyState::Complete,
                     is_read: page_is_read,
                     is_starred: page_is_starred,
                     is_draft: false,
@@ -867,6 +868,7 @@ impl SyncWorker {
                 body_text: parsed.body_text.clone(),
                 body_html_raw: parsed.body_html.clone(),
                 has_attachments: parsed.has_attachments,
+                body_state: pebble_core::BodyState::Complete,
                 is_read: initial_flags.get(&uid).is_some_and(|(read, _)| *read),
                 is_starred: initial_flags.get(&uid).is_some_and(|(_, starred)| *starred),
                 is_draft: false,
@@ -913,6 +915,7 @@ impl SyncWorker {
                 message: msg,
                 folder_ids,
                 attachments: parsed.attachments,
+                remote_size: 0,
                 context: ImapMessageContext {
                     uid,
                     repairing_incomplete,

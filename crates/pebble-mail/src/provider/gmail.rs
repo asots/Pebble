@@ -605,6 +605,7 @@ impl GmailProvider {
             body_text,
             body_html_raw,
             has_attachments,
+            body_state: pebble_core::BodyState::Complete,
             is_read,
             is_starred,
             is_draft,

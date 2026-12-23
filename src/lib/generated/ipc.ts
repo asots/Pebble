@@ -42,6 +42,8 @@ failed: number, };
 
 export type BilingualSegment = { source: string, target: string, };
 
+export type BodyState = "complete" | "header_only" | "failed";
+
 export type ConnectionSecurity = "tls" | "starttls" | "plain";
 
 export type Contact = { id: string, display_name: string, notes: string, is_favorite: boolean, emails: Array<ContactEmail>, created_at: number, updated_at: number, };
@@ -80,7 +82,7 @@ export type KnownContact = { name: string | null, address: string, };
 
 export type Label = { id: string, name: string, color: string, is_system: boolean, rule_id: string | null, };
 
-export type Message = { id: string, account_id: string, remote_id: string, message_id_header: string | null, in_reply_to: string | null, references_header: string | null, thread_id: string | null, subject: string, snippet: string, from_address: string, from_name: string, to_list: Array<EmailAddress>, cc_list: Array<EmailAddress>, bcc_list: Array<EmailAddress>, body_text: string, body_html_raw: string, has_attachments: boolean, is_read: boolean, is_starred: boolean, is_draft: boolean, date: number, remote_version: string | null, is_deleted: boolean, deleted_at: number | null, created_at: number, updated_at: number, };
+export type Message = { id: string, account_id: string, remote_id: string, message_id_header: string | null, in_reply_to: string | null, references_header: string | null, thread_id: string | null, subject: string, snippet: string, from_address: string, from_name: string, to_list: Array<EmailAddress>, cc_list: Array<EmailAddress>, bcc_list: Array<EmailAddress>, body_text: string, body_html_raw: string, has_attachments: boolean, body_state: BodyState, is_read: boolean, is_starred: boolean, is_draft: boolean, date: number, remote_version: string | null, is_deleted: boolean, deleted_at: number | null, created_at: number, updated_at: number, };
 
 export type MessageSummary = { id: string, account_id: string, remote_id: string, message_id_header: string | null, in_reply_to: string | null, references_header: string | null, thread_id: string | null, subject: string, snippet: string, from_address: string, from_name: string, to_list: Array<EmailAddress>, cc_list: Array<EmailAddress>, bcc_list: Array<EmailAddress>, has_attachments: boolean, is_read: boolean, is_starred: boolean, is_draft: boolean, date: number, remote_version: string | null, is_deleted: boolean, deleted_at: number | null, created_at: number, updated_at: number, };
 

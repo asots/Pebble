@@ -29,6 +29,7 @@ fn render() -> String {
         pebble_core::FolderType,
         pebble_core::FolderRole,
         pebble_core::Message,
+        pebble_core::BodyState,
         pebble_core::MessageSummary,
         pebble_core::EmailAddress,
         pebble_core::Attachment,

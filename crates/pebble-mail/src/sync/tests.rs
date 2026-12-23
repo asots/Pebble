@@ -83,6 +83,7 @@ fn test_store_with_message(message_id: &str) -> Arc<Store> {
         body_text: String::new(),
         body_html_raw: String::new(),
         has_attachments: true,
+        body_state: pebble_core::BodyState::Complete,
         is_read: false,
         is_starred: false,
         is_draft: false,
@@ -221,6 +222,7 @@ fn new_messages(store: &Store) -> Vec<NewMessage<u32>> {
             },
             folder_ids: vec!["folder-1".to_string()],
             attachments: vec![test_attachment("report.bin", b"attachment")],
+            remote_size: 0,
             context: n,
         })
         .collect()
@@ -700,6 +702,7 @@ fn imap_uidvalidity_change_keeps_old_generation_until_snapshot_commits() {
         body_text: String::new(),
         body_html_raw: String::new(),
         has_attachments: false,
+        body_state: pebble_core::BodyState::Complete,
         is_read: false,
         is_starred: false,
         is_draft: false,

@@ -107,6 +107,7 @@ impl Iterator for Messages {
             body_html_raw: format!("<html><body><p>{body}</p></body></html>"),
             body_text: body,
             has_attachments: false,
+            body_state: pebble_core::BodyState::Complete,
             is_read: index.is_multiple_of(2),
             is_starred: index.is_multiple_of(20),
             is_draft: false,

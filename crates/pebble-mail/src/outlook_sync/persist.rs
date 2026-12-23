@@ -259,6 +259,7 @@ impl OutlookSyncWorker {
                 message: msg.clone(),
                 folder_ids: vec![folder.id.clone()],
                 attachments,
+                remote_size: 0,
                 context: (),
             });
             failure_count += self.store_new_batch(ready, &mut threads, notify_new).await;

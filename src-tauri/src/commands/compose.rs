@@ -177,6 +177,7 @@ fn stage_outgoing_message(
         body_text: outgoing.body_text.clone(),
         body_html_raw: outgoing.body_html.clone().unwrap_or_default(),
         has_attachments: !attachments.is_empty(),
+        body_state: pebble_core::BodyState::Complete,
         is_read: true,
         is_starred: false,
         is_draft: false,

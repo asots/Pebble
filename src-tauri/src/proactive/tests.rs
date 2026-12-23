@@ -94,6 +94,7 @@ fn put_to(
         body_text: body.into(),
         body_html_raw: String::new(),
         has_attachments: false,
+        body_state: pebble_core::BodyState::Complete,
         is_read: false,
         is_starred: false,
         is_draft: false,
