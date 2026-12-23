@@ -345,7 +345,7 @@ export default function StatusBar() {
         queryKey: pendingMailOpsSummaryQueryKey(activeAccountId),
       });
       queryClient.invalidateQueries({ queryKey: ["folders"] });
-      queryClient.invalidateQueries({ queryKey: ["messages"] });
+      scheduleListCheck();
       queryClient.invalidateQueries({ queryKey: ["threads"] });
       // Reverted/abandoned ops can move or delete messages on the board.
       void invalidateKanbanQueries(queryClient);

@@ -165,6 +165,19 @@ describe("StatusBar realtime mail events", () => {
     expect(mocks.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["folder-unread-counts"] });
   });
 
+  it("compares message lists instead of reloading them when pending operations change", async () => {
+    render(<StatusBar />);
+    await waitFor(() => expect(mocks.listeners.has("mail:pending-ops-changed")).toBe(true));
+
+    mocks.listeners.get("mail:pending-ops-changed")?.({ payload: null });
+
+    expect(mocks.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["threads"] });
+    // Only lists off screen are marked stale; open ones are compared first.
+    await waitFor(() => expect(mocks.invalidateQueries)
+      .toHaveBeenCalledWith({ queryKey: ["messages"], type: "inactive" }));
+    expect(mocks.invalidateQueries).not.toHaveBeenCalledWith({ queryKey: ["messages"] });
+  });
+
   it("ignores sync progress from another account", async () => {
     render(<StatusBar />);
 
