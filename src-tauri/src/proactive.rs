@@ -92,6 +92,10 @@ pub fn find_awaiting_replies(
     let email = account.email.trim().to_lowercase();
     let mut found = Vec::new();
     for message in messages {
+        // Whether it asks for a reply is in the body; a later scan sees it.
+        if !message.body_state.is_complete() {
+            continue;
+        }
         if store
             .agent_event_exists(&format!("awaiting:{}", message.id))
             .unwrap_or(true)

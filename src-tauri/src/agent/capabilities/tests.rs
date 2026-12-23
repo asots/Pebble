@@ -516,3 +516,27 @@ fn replies_keep_reply_prefixes_and_can_reply_all() {
         assert!(!has_reply_prefix(subject), "{subject}");
     }
 }
+
+/// A message that is only listed so far must not read as an empty one.
+#[test]
+fn mail_without_its_content_says_so() {
+    let f = setup();
+    let from = "dana@partner.example";
+    let mut listed = put(&f, "w1", "work", from, "Launch plan", "", "t1", 5);
+    listed.body_state = pebble_core::BodyState::HeaderOnly;
+    f.store.hard_delete_messages(&["w1".to_string()]).unwrap();
+    f.store
+        .insert_message(&listed, &["work-inbox".to_string()])
+        .unwrap();
+    let mut caps = Capabilities::new(&f.store, &f.search, work_scope());
+    let found = caps.call("search_mail", r#"{"query": "launch"}"#);
+    let thread = caps.call("read_thread", r#"{"message_id": "w1"}"#);
+    let message = caps.read_message("w1").unwrap();
+    for text in [
+        &found["results"][0]["snippet"],
+        &thread["messages"][0]["body"],
+        &message["body"],
+    ] {
+        assert_eq!(text, NOT_DOWNLOADED);
+    }
+}

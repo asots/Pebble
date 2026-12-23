@@ -19,6 +19,8 @@ pub struct SyncHandle {
     pub stop_tx: watch::Sender<bool>,
     pub trigger_tx: mpsc::UnboundedSender<SyncTrigger>,
     pub task: tokio::task::JoinHandle<()>,
+    /// Asks an IMAP worker for the body of a message listed without one.
+    pub body_requests: Option<pebble_mail::BodyRequests>,
 }
 
 pub struct AppState {
@@ -35,6 +37,8 @@ pub struct AppState {
     pub notifications_enabled: Arc<AtomicBool>,
     pub notification_attention_active: Arc<AtomicBool>,
     pub keep_running_in_background: Arc<AtomicBool>,
+    /// Experimental: list IMAP history from headers, then download bodies.
+    pub header_first_sync: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -57,6 +61,7 @@ impl AppState {
             notifications_enabled: Arc::new(AtomicBool::new(true)),
             notification_attention_active: Arc::new(AtomicBool::new(false)),
             keep_running_in_background: Arc::new(AtomicBool::new(true)),
+            header_first_sync: Arc::new(AtomicBool::new(false)),
         }
     }
 }

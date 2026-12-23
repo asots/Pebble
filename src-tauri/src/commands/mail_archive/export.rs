@@ -268,6 +268,9 @@ fn serialize_cached_message(store: &Store, root: &Path, message: &Message) -> Re
     if let Some(ids) = &message.references_header {
         headers.set(header::References::from(ids.clone()));
     }
+    if !message.body_state.is_complete() {
+        return Err(invalid("Message is not downloaded yet; export refused"));
+    }
     if message.body_text.len() > MAX_BODY_BYTES || message.body_html_raw.len() > MAX_BODY_BYTES {
         return Err(invalid("Cached body exceeds archive limit"));
     }
@@ -733,6 +736,15 @@ mod tests {
                     is_inline: attachment.meta.is_inline,
                 })
                 .unwrap();
+        }
+        for state in [
+            pebble_core::BodyState::HeaderOnly,
+            pebble_core::BodyState::Failed,
+        ] {
+            let mut listed = message.clone();
+            listed.body_state = state;
+            let refused = serialize_cached_message(&fixture.store, &root, &listed).unwrap_err();
+            assert!(refused.to_string().contains("not downloaded"), "{refused}");
         }
         let raw = serialize_cached_message(&fixture.store, &root, &message).unwrap();
         let (roundtrip, parsed) = parse(&raw).unwrap();

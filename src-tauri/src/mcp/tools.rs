@@ -19,10 +19,10 @@ use pebble_store::Store;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::agent::capabilities::{local_day, Capabilities, DraftArgs, FollowArgs, RecentArgs};
+use crate::agent::capabilities::{
+    local_day, snippet, Capabilities, DraftArgs, FollowArgs, RecentArgs,
+};
 use crate::agent::mail_search::{self, MailQuery};
-
-const SNIPPET_CHARS: usize = 200;
 
 /// What a successful call touched (for the audit log).
 #[derive(Debug, Clone, PartialEq)]
@@ -90,14 +90,6 @@ fn level_name(level: Level) -> &'static str {
         Level::Body => "full text",
         Level::Drafts => "draft proposals",
     }
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    let mut out: String = text.chars().take(max).collect();
-    if text.chars().count() > max {
-        out.push('…');
-    }
-    out
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -257,10 +249,11 @@ fn listing(message: &pebble_core::Message, folders: &[String], grant: &Granted) 
         "folders": folders,
         "unread": !message.is_read,
         "starred": message.is_starred,
-        "has_attachments": message.has_attachments,
+        // Null: not known before the message is downloaded.
+        "has_attachments": message.body_state.is_complete().then_some(message.has_attachments),
     });
     if grant.level >= Level::Summary {
-        item["snippet"] = json!(truncate(&redact_codes(&message.snippet), SNIPPET_CHARS));
+        item["snippet"] = json!(snippet(message));
     }
     item
 }
@@ -391,6 +384,13 @@ fn add_attachments(store: &Store, message: &mut Value) {
     else {
         return;
     };
+    let downloaded = store
+        .get_message(&id)
+        .is_ok_and(|message| message.is_some_and(|m| m.body_state.is_complete()));
+    if !downloaded {
+        message["attachments"] = Value::Null;
+        return;
+    }
     let attachments: Vec<Value> = store
         .list_attachments_by_message(&id)
         .unwrap_or_default()

@@ -135,7 +135,14 @@ fn addresses_in(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Stands in for the content of a message that is only listed so far, so
+/// that nothing takes it for an empty message.
+pub(crate) const NOT_DOWNLOADED: &str = "[Not downloaded yet. Only the sender, recipients, subject and date are known; the content and attachments are unknown.]";
+
 fn clean_body(message: &Message) -> String {
+    if !message.body_state.is_complete() {
+        return NOT_DOWNLOADED.to_string();
+    }
     let text = if message.body_text.trim().is_empty() {
         pebble_core::strip_html_for_snippet(&message.body_html_raw)
     } else {
@@ -145,6 +152,14 @@ fn clean_body(message: &Message) -> String {
         &redact_codes(pebble_notify::awaiting::strip_quoted(&text).trim()),
         BODY_CHARS,
     )
+}
+
+/// The start of a message for lists; says so when it is not known yet.
+pub(crate) fn snippet(message: &Message) -> String {
+    if !message.body_state.is_complete() {
+        return NOT_DOWNLOADED.to_string();
+    }
+    truncate(&redact_codes(&message.snippet), SNIPPET_CHARS)
 }
 
 pub(crate) fn local_day(ts: i64) -> String {
@@ -256,7 +271,7 @@ impl<'a> Capabilities<'a> {
             "subject": redact_codes(&message.subject),
             "date": local_day(message.date),
             "unread": !message.is_read,
-            "snippet": truncate(&redact_codes(&message.snippet), SNIPPET_CHARS),
+            "snippet": snippet(message),
             "thread_id": message.thread_id,
         })
     }

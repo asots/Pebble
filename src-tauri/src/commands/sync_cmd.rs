@@ -167,6 +167,7 @@ async fn start_sync_inner(
                 stop_tx: placeholder_tx,
                 trigger_tx: placeholder_trigger_tx,
                 task: placeholder_task,
+                body_requests: None,
             },
         );
     }
@@ -242,7 +243,7 @@ async fn start_sync_inner(
 
     // Build the provider-specific task. If this fails (e.g. token decode error,
     // IMAP config parse error), remove the placeholder so the account can retry.
-    let task = match build_sync_task(
+    let (task, body_requests) = match build_sync_task(
         state,
         store,
         attachments_dir,
@@ -257,7 +258,7 @@ async fn start_sync_inner(
         poll_interval_secs,
         account,
     ) {
-        Ok(task) => task,
+        Ok(built) => built,
         Err(e) => {
             release_reserved_slot(state, &account_id, generation).await;
             return Err(e);
@@ -301,6 +302,7 @@ async fn start_sync_inner(
             stop_tx,
             trigger_tx,
             task,
+            body_requests,
         },
     ) {
         previous.task.abort();
@@ -356,6 +358,84 @@ pub(crate) async fn request_sync(
         }
     }
     Ok(())
+}
+
+/// How long the reader waits for the body of a message. The download goes on
+/// after that, and the reader hears of its end like of any stored message.
+const BODY_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Download the body of a message that so far is only listed, ahead of all
+/// others. Does nothing when it is stored already.
+#[tauri::command]
+pub async fn fetch_message_body(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    message_id: String,
+) -> std::result::Result<(), PebbleError> {
+    let message = state
+        .store
+        .get_message(&message_id)?
+        .ok_or_else(|| PebbleError::Validation("Message not found".to_string()))?;
+    if message.body_state.is_complete() {
+        return Ok(());
+    }
+    let fetch = request_message_body(&app, &state, &message.account_id, &message_id);
+    tokio::time::timeout(BODY_FETCH_TIMEOUT, fetch)
+        .await
+        .unwrap_or_else(|_| {
+            Err(PebbleError::Network(
+                "Downloading the message timed out".to_string(),
+            ))
+        })
+}
+
+async fn request_message_body(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    account_id: &str,
+    message_id: &str,
+) -> std::result::Result<(), PebbleError> {
+    let mut started = false;
+    loop {
+        let worker = {
+            let handles = state.sync_handles.lock().await;
+            handles
+                .get(account_id)
+                .filter(|handle| !handle.task.is_finished())
+                .map(|handle| (handle.body_requests.clone(), handle.trigger_tx.clone()))
+        };
+        match worker {
+            Some((Some(requests), trigger_tx)) => {
+                if let Some(result) = requests.fetch(message_id).await {
+                    if matches!(result, Err(PebbleError::Network(_))) {
+                        // Have the worker look for the server now rather
+                        // than at its next retry.
+                        let _ = trigger_tx.send(SyncTrigger::NetworkOnline);
+                    }
+                    return result;
+                }
+            }
+            // A worker is being set up.
+            Some((None, _)) => {}
+            None if started => {
+                // The one-shot worker is gone. It downloads what it can
+                // before it ends.
+                let message = state.store.get_message(message_id)?;
+                return match message {
+                    Some(message) if !message.body_state.is_complete() => Err(
+                        PebbleError::Network("The message could not be downloaded".to_string()),
+                    ),
+                    _ => Ok(()),
+                };
+            }
+            None => {
+                started = true;
+                start_sync_inner(app, state, account_id.to_string(), Some(0)).await?;
+                continue;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 fn provider_slug(provider: &ProviderType) -> &'static str {
@@ -552,7 +632,14 @@ fn build_sync_task(
     account_id_clone: String,
     poll_interval_secs: Option<u64>,
     account: pebble_core::Account,
-) -> std::result::Result<tokio::task::JoinHandle<()>, PebbleError> {
+) -> std::result::Result<
+    (
+        tokio::task::JoinHandle<()>,
+        Option<pebble_mail::BodyRequests>,
+    ),
+    PebbleError,
+> {
+    let mut body_requests = None;
     let task = match account.provider {
         ProviderType::Gmail => {
             // --- Gmail: REST API over HTTPS ---
@@ -785,6 +872,15 @@ fn build_sync_task(
             };
 
             let provider = Arc::new(ImapMailProvider::new(imap_config));
+            let worker = SyncWorker::new(
+                account_id_clone.clone(),
+                provider,
+                store,
+                stop_rx,
+                attachments_dir,
+            )
+            .with_header_first(Arc::clone(&state.header_first_sync));
+            body_requests = Some(worker.body_requests());
             tokio::spawn(async move {
                 let mut config = SyncConfig::default();
                 if let Some(interval) = poll_interval_secs {
@@ -828,18 +924,12 @@ fn build_sync_task(
                         );
                     }
                 });
-                let worker = SyncWorker::new(
-                    account_id_clone.clone(),
-                    provider,
-                    store,
-                    stop_rx,
-                    attachments_dir,
-                )
-                .with_error_tx(error_tx)
-                .with_message_tx(message_tx)
-                .with_progress_tx(progress_tx)
-                .with_runtime_status_tx(runtime_status_tx)
-                .with_thread_refresh_tx(spawn_thread_refresh_forwarder(&app_for_progress));
+                let worker = worker
+                    .with_error_tx(error_tx)
+                    .with_message_tx(message_tx)
+                    .with_progress_tx(progress_tx)
+                    .with_runtime_status_tx(runtime_status_tx)
+                    .with_thread_refresh_tx(spawn_thread_refresh_forwarder(&app_for_progress));
                 worker.run(config, Some(trigger_rx)).await;
                 let _ = app_for_progress.emit(
                     events::MAIL_SYNC_COMPLETE,
@@ -850,7 +940,7 @@ fn build_sync_task(
         }
     };
 
-    Ok(task)
+    Ok((task, body_requests))
 }
 
 #[tauri::command]
@@ -1121,6 +1211,7 @@ mod trigger_tests {
             stop_tx,
             trigger_tx,
             task: spawn_sync_start_placeholder(stop_rx, trigger_rx),
+            body_requests: None,
         };
         assert!(reserved_slot_is_current(Some(&handle), 7));
         // A newer start (or a removed slot) means our reservation was cancelled.
