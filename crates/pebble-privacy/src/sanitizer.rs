@@ -428,13 +428,19 @@ fn strip_element_pair(html: &str, tag: &str) -> String {
     let close_pattern = format!("</{tag}");
     let mut stripped = String::with_capacity(html.len());
     let mut offset = 0;
+    // Once no end tag follows, none follows any later start tag either, so
+    // don't scan to the end again for each of them.
+    let mut may_close = true;
 
     while let Some(start_rel) = find_ascii_case_insensitive(&html[offset..], &open_pattern) {
         let start = offset + start_rel;
         stripped.push_str(&html[offset..start]);
 
-        let Some(close_start_rel) = find_ascii_case_insensitive(&html[start..], &close_pattern)
-        else {
+        let close_start_rel = may_close
+            .then(|| find_ascii_case_insensitive(&html[start..], &close_pattern))
+            .flatten();
+        let Some(close_start_rel) = close_start_rel else {
+            may_close = false;
             if let Some(open_end_rel) = find_tag_end(&html[start..]) {
                 offset = start + open_end_rel + 1;
                 continue;
@@ -454,10 +460,32 @@ fn strip_element_pair(html: &str, tag: &str) -> String {
     stripped
 }
 
+/// Byte offset of the first `needle` in `haystack`, ignoring ASCII case.
+///
+/// Callers search the rest of the document once per tag, so this must stop at
+/// the match and allocate nothing: work on the whole rest makes rendering
+/// quadratic in the number of tags. Every needle here starts with `<`, which
+/// `str::find` skips to quickly; any other needle works too, only slower.
 fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    haystack
-        .to_ascii_lowercase()
-        .find(&needle.to_ascii_lowercase())
+    let Some(first) = needle.chars().next() else {
+        return Some(0);
+    };
+    let either_case = [first.to_ascii_lowercase(), first.to_ascii_uppercase()];
+    let mut from = 0;
+    loop {
+        let rest = &haystack[from..];
+        let start = from
+            + if first.is_ascii_alphabetic() {
+                rest.find(either_case)?
+            } else {
+                rest.find(first)?
+            };
+        let candidate = haystack.as_bytes().get(start..start + needle.len())?;
+        if candidate.eq_ignore_ascii_case(needle.as_bytes()) {
+            return Some(start);
+        }
+        from = start + first.len_utf8();
+    }
 }
 
 fn find_tag_end(html: &str) -> Option<usize> {
@@ -2038,5 +2066,215 @@ mod tests {
         assert!(result
             .html
             .contains(r#"<a href="mailto:support@example.com" target="_blank" rel="noopener noreferrer">support@example.com</a>"#));
+    }
+
+    /// The implementation `find_ascii_case_insensitive` replaced, kept as the
+    /// reference for its results.
+    fn find_by_lowercasing(haystack: &str, needle: &str) -> Option<usize> {
+        haystack
+            .to_ascii_lowercase()
+            .find(&needle.to_ascii_lowercase())
+    }
+
+    /// `strip_element_pair` as it was before it remembered a missing end tag.
+    fn strip_element_pair_reference(html: &str, tag: &str) -> String {
+        let open_pattern = format!("<{tag}");
+        let close_pattern = format!("</{tag}");
+        let mut stripped = String::new();
+        let mut offset = 0;
+        while let Some(start_rel) = find_by_lowercasing(&html[offset..], &open_pattern) {
+            let start = offset + start_rel;
+            stripped.push_str(&html[offset..start]);
+            let Some(close_start_rel) = find_by_lowercasing(&html[start..], &close_pattern) else {
+                if let Some(open_end_rel) = find_tag_end(&html[start..]) {
+                    offset = start + open_end_rel + 1;
+                    continue;
+                }
+                offset = html.len();
+                break;
+            };
+            let close_start = start + close_start_rel;
+            let Some(close_end_rel) = find_tag_end(&html[close_start..]) else {
+                offset = html.len();
+                break;
+            };
+            offset = close_start + close_end_rel + 1;
+        }
+        stripped.push_str(&html[offset..]);
+        stripped
+    }
+
+    /// Deterministic pseudo-random numbers (xorshift), so a failure repeats.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % limit as u64) as usize
+        }
+
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[self.below(items.len())]
+        }
+
+        fn mixed_case(&mut self, text: &str) -> String {
+            text.chars()
+                .map(|c| match self.below(2) {
+                    0 => c.to_ascii_uppercase(),
+                    _ => c.to_ascii_lowercase(),
+                })
+                .collect()
+        }
+    }
+
+    /// Characters whose Unicode case mapping reaches ASCII (U+212A is the Kelvin
+    /// sign, `ſ` the long s, `İ` a dotted I) must not match an ASCII letter.
+    const PIECES: &[&str] = &[
+        "<",
+        "<<",
+        "</",
+        ">",
+        "/",
+        "\"",
+        "'",
+        " ",
+        "a",
+        "S",
+        "s",
+        "\u{212A}",
+        "ſ",
+        "ſtyle",
+        "İ",
+        "é",
+        "会议",
+        "😀",
+        "\u{0}",
+        "<style",
+        "</style",
+        "<head",
+        "</head",
+        "<title",
+        "</title",
+        "<body",
+        "<html",
+        "<!doctype",
+        "<link",
+        "style",
+        "<ſtyle",
+        "<é",
+    ];
+
+    fn random_html(random: &mut Random) -> String {
+        let mut html = String::new();
+        for _ in 0..random.below(24) {
+            let piece = random.pick(PIECES);
+            html.push_str(&random.mixed_case(piece));
+        }
+        // Often end in the middle of a tag.
+        if random.below(2) == 0 {
+            let tag = random.pick(&["</style", "<!doctype", "<title", "</head"]);
+            let tag = random.mixed_case(tag);
+            html.push_str(&tag[..1 + random.below(tag.len())]);
+        }
+        html
+    }
+
+    #[test]
+    fn case_insensitive_search_matches_the_lowercasing_reference() {
+        const NEEDLES: &[&str] = &[
+            "<style",
+            "</style",
+            "<head",
+            "</head",
+            "<title",
+            "</title",
+            "<body",
+            "</body",
+            "<html",
+            "<link",
+            "<!doctype", // Not used today, but must not break silently.
+            "",
+            "<",
+            "<STYLE",
+            "style",
+            "S",
+            "k",
+            "é",
+            "<é",
+            "会议",
+            "\u{0}",
+        ];
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        let (mut found, mut missing) = (0, 0);
+        for _ in 0..20_000 {
+            let html = random_html(&mut random);
+            for needle in NEEDLES {
+                let expected = find_by_lowercasing(&html, needle);
+                assert_eq!(
+                    find_ascii_case_insensitive(&html, needle),
+                    expected,
+                    "{needle:?} in {html:?}"
+                );
+                match expected {
+                    Some(_) => found += 1,
+                    None => missing += 1,
+                }
+            }
+        }
+        assert!(found > 10_000 && missing > 10_000, "{found} / {missing}");
+    }
+
+    #[test]
+    fn strip_element_pair_matches_the_reference() {
+        let mut random = Random(0xD1B5_4A32_D192_ED03);
+        for _ in 0..20_000 {
+            let html = random_html(&mut random);
+            for tag in ["head", "title"] {
+                assert_eq!(
+                    strip_element_pair(&html, tag),
+                    strip_element_pair_reference(&html, tag),
+                    "<{tag}> in {html:?}"
+                );
+            }
+        }
+    }
+
+    /// Fails when `work` is quadratic in the length of its input. The input
+    /// grows 16 times: linear work takes about 16 times as long, quadratic
+    /// about 256. The best of several runs and a limit between the two keep a
+    /// busy machine from failing this.
+    fn assert_not_quadratic(unit: &str, work: impl Fn(&str)) {
+        let best_time = |html: &str| {
+            (0..7)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    work(html);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let small = best_time(&unit.repeat(250));
+        let large = best_time(&unit.repeat(4_000));
+        assert!(
+            large < small * 80,
+            "16 times the input took {large:?} instead of {small:?}"
+        );
+    }
+
+    #[test]
+    fn many_style_blocks_are_not_quadratic() {
+        assert_not_quadratic("<style>.a{color:red}</style><p>会议 part</p>", |html| {
+            std::hint::black_box(rewrite_style_tag_contents(html, str::to_string));
+        });
+    }
+
+    #[test]
+    fn many_unclosed_metadata_tags_are_not_quadratic() {
+        assert_not_quadratic("<title>part ", |html| {
+            std::hint::black_box(strip_element_pair(html, "title"));
+        });
     }
 }
