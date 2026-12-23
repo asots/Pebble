@@ -23,8 +23,8 @@ use crate::state::AppState;
 
 use super::{
     classify_remote_delete_result, connect_gmail, connect_imap, connect_outlook,
-    find_message_folder, queued_remote_error, remote_mutation_allows_local_commit,
-    RemoteMutationOutcome,
+    find_message_folder, load_imap_config, queued_remote_error,
+    remote_mutation_allows_local_commit, RemoteMutationOutcome,
 };
 
 /// A connected provider, ready for operations.
@@ -66,7 +66,8 @@ fn pop3_unsupported() -> PebbleError {
 }
 
 /// Connect to the account's provider as a [`RemoteMailOps`]. POP3 has no
-/// remote mutations and yields [`PebbleError::UnsupportedProvider`].
+/// remote mutations and yields [`PebbleError::UnsupportedProvider`]. An IMAP
+/// connection goes back to the account's pool on [`RemoteMailOps::close`].
 pub(crate) async fn connect_remote(
     state: &AppState,
     account_id: &str,
@@ -75,7 +76,10 @@ pub(crate) async fn connect_remote(
     Ok(match provider_type {
         ProviderType::Gmail => Box::new(connect_gmail(state, account_id).await?),
         ProviderType::Outlook => Box::new(connect_outlook(state, account_id).await?),
-        ProviderType::Imap => Box::new(connect_imap(state, account_id).await?),
+        ProviderType::Imap => {
+            let config = load_imap_config(&state.store, &state.crypto, account_id)?;
+            state.imap_actions.connect(account_id, config).await?
+        }
         ProviderType::Pop3 => return Err(pop3_unsupported()),
     })
 }

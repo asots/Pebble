@@ -370,7 +370,8 @@ impl ImapProvider {
     pub async fn disconnect(&self) -> Result<()> {
         let mut guard = self.session.lock().await;
         if let Some(sess) = guard.as_mut() {
-            let _ = sess.logout().await;
+            // The goodbye is a courtesy: do not wait long on a dead connection.
+            let _ = tokio::time::timeout(Duration::from_secs(3), sess.logout()).await;
             *guard = None;
         }
         Ok(())

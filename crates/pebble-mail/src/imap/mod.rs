@@ -3,10 +3,13 @@ pub mod folder_management;
 mod connect;
 mod fetch;
 mod ops;
+mod pool;
 mod transport;
 
 pub(crate) use transport::AcceptInvalidCertsVerifier;
 use transport::*;
+
+pub use pool::ImapActionPool;
 
 pub fn decode_folder_name(remote_id: &str) -> String {
     utf7_imap::decode_utf7_imap(remote_id.to_owned())

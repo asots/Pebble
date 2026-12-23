@@ -1017,6 +1017,7 @@ pub async fn delete_account(
         DELETE_ACCOUNT_SYNC_STOP_TIMEOUT,
     )
     .await;
+    state.imap_actions.close(&account_id).await;
 
     // 2. Collect message IDs for attachment cleanup (before DB delete).
     let message_ids = match state.store.list_message_ids_by_account(&account_id) {

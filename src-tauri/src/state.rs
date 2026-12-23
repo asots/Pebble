@@ -39,6 +39,8 @@ pub struct AppState {
     pub keep_running_in_background: Arc<AtomicBool>,
     /// Experimental: list IMAP history from headers, then download bodies.
     pub header_first_sync: Arc<AtomicBool>,
+    /// IMAP connections kept open between user actions.
+    pub imap_actions: pebble_mail::ImapActionPool,
 }
 
 impl AppState {
@@ -62,6 +64,7 @@ impl AppState {
             notification_attention_active: Arc::new(AtomicBool::new(false)),
             keep_running_in_background: Arc::new(AtomicBool::new(true)),
             header_first_sync: Arc::new(AtomicBool::new(false)),
+            imap_actions: Default::default(),
         }
     }
 }

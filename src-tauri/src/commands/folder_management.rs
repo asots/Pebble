@@ -215,6 +215,8 @@ pub async fn rename_mail_folder(
     let lock = account_lock(&account_id).await;
     let _guard = lock.lock().await;
     let restart = pause_sync(&state, &account_id).await;
+    // Some servers refuse to rename a mailbox that a connection has open.
+    state.imap_actions.close(&account_id).await;
     let result = rename_folder_inner(&state, &account_id, &folder_id, &name).await;
     if restart {
         let _ = super::sync_cmd::start_sync(app, state, account_id, None).await;
@@ -294,6 +296,8 @@ pub async fn rename_mail_folder_namespace(
     let lock = account_lock(&account_id).await;
     let _guard = lock.lock().await;
     let restart = pause_sync(&state, &account_id).await;
+    // Some servers refuse to rename a mailbox that a connection has open.
+    state.imap_actions.close(&account_id).await;
     let result = rename_namespace_inner(&state, &account_id, &remote_id, &name).await;
     if restart {
         let _ = super::sync_cmd::start_sync(app, state, account_id, None).await;
