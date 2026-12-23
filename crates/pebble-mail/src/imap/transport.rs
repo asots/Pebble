@@ -175,70 +175,150 @@ pub(super) fn check_select_complete(info: &async_imap::types::Mailbox) -> Result
     Ok(())
 }
 
-/// `UID SEARCH` that only succeeds on the command's tagged OK.
+/// Run a command and wait for its tagged reply. `on_untagged` sees every
+/// other response. Returns why the server refused (NO or BAD), if it did.
 ///
-/// async-imap's `uid_search` returns the UIDs collected so far when the
-/// stream ends, and drops a tagged NO/BAD, so a dead connection or a
-/// refused search both look like "no messages match". Callers use the
-/// result to decide what was deleted on the server, so both must be errors.
+/// async-imap's response streams end the same way on the tagged OK, on a
+/// tagged NO/BAD and when the connection closes, so a dropped or refused
+/// command looks like one that succeeded. Here a closed connection is an
+/// error and a refusal is reported.
+pub(super) async fn run_strict(
+    sess: &mut ImapSession,
+    operation: &str,
+    command: &str,
+    mut on_untagged: impl FnMut(&async_imap::imap_proto::Response<'_>),
+) -> Result<Option<String>> {
+    use async_imap::imap_proto::{Response, Status};
+
+    let tag = with_imap_timeout(
+        operation,
+        IMAP_COMMAND_TIMEOUT_SECS,
+        sess.run_command(command),
+    )
+    .await?;
+    let reply = async {
+        loop {
+            let response = sess
+                .read_response()
+                .await
+                .ok_or_else(|| {
+                    PebbleError::Network(format!(
+                        "{operation} failed: connection closed before the server finished"
+                    ))
+                })?
+                .map_err(|e| PebbleError::Network(format!("{operation} failed: {e}")))?;
+            match response.parsed() {
+                Response::Done {
+                    tag: done_tag,
+                    status,
+                    information,
+                    ..
+                } if *done_tag == tag => {
+                    return Ok((*status != Status::Ok).then(|| {
+                        format!(
+                            "server replied {status:?}: {}",
+                            information.as_deref().unwrap_or("")
+                        )
+                    }));
+                }
+                // May include leftovers of an earlier, abandoned command.
+                untagged => on_untagged(untagged),
+            }
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(IMAP_COMMAND_TIMEOUT_SECS), reply).await {
+        Ok(result) => result,
+        Err(_) => Err(imap_timeout_error(
+            &format!("{operation} collect"),
+            IMAP_COMMAND_TIMEOUT_SECS,
+        )),
+    }
+}
+
+/// [`run_strict`] for a command that has to be accepted: a refusal is an
+/// error too.
+pub(super) async fn run_accepted(
+    sess: &mut ImapSession,
+    operation: &str,
+    command: &str,
+    on_untagged: impl FnMut(&async_imap::imap_proto::Response<'_>),
+) -> Result<()> {
+    match run_strict(sess, operation, command, on_untagged).await? {
+        None => Ok(()),
+        Some(refusal) => Err(PebbleError::Network(format!(
+            "{operation} failed: {refusal}"
+        ))),
+    }
+}
+
+/// A mailbox name (or pattern) as a quoted string.
+pub(super) fn quoted(name: &str) -> Result<String> {
+    if name.contains(['\r', '\n', '\0']) {
+        return Err(PebbleError::Validation("Invalid mailbox name".into()));
+    }
+    Ok(format!(
+        "\"{}\"",
+        name.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+/// One mailbox of a LIST reply.
+#[derive(Debug)]
+pub(super) struct ListedMailbox {
+    /// As on the wire (modified UTF-7).
+    pub(super) name: String,
+    pub(super) delimiter: Option<String>,
+    pub(super) attributes: Vec<NameAttribute<'static>>,
+}
+
+/// `LIST` below the namespace root. `pattern` is sent as it is.
+pub(super) async fn list_strict(
+    sess: &mut ImapSession,
+    pattern: &str,
+) -> Result<Vec<ListedMailbox>> {
+    use async_imap::imap_proto::{MailboxDatum, Response};
+
+    let mut mailboxes = Vec::new();
+    run_accepted(sess, "LIST", &format!("LIST \"\" {pattern}"), |response| {
+        if let Response::MailboxData(MailboxDatum::List {
+            name_attributes,
+            delimiter,
+            name,
+        }) = response
+        {
+            mailboxes.push(ListedMailbox {
+                name: name.to_string(),
+                delimiter: delimiter.as_deref().map(str::to_owned),
+                attributes: name_attributes
+                    .iter()
+                    .cloned()
+                    .map(NameAttribute::into_owned)
+                    .collect(),
+            });
+        }
+    })
+    .await?;
+    Ok(mailboxes)
+}
+
+/// `UID SEARCH` that only succeeds on the command's tagged OK. Callers use
+/// the result to decide what was deleted on the server, so a dead connection
+/// or a refused search must not look like "no messages match".
 pub(super) async fn uid_search_strict(
     sess: &mut ImapSession,
     operation: &str,
     query: impl AsRef<str>,
 ) -> Result<Vec<u32>> {
+    use async_imap::imap_proto::{MailboxDatum, Response};
+
     let command = format!("UID SEARCH {}", query.as_ref());
-    let search = async {
-        let tag = sess
-            .run_command(&command)
-            .await
-            .map_err(|e| PebbleError::Network(format!("{operation} failed: {e}")))?;
-        read_search_response(sess, &tag, operation).await
-    };
-    match tokio::time::timeout(Duration::from_secs(IMAP_COMMAND_TIMEOUT_SECS), search).await {
-        Ok(result) => result,
-        Err(_) => Err(imap_timeout_error(operation, IMAP_COMMAND_TIMEOUT_SECS)),
-    }
-}
-
-async fn read_search_response(
-    sess: &mut ImapSession,
-    tag: &async_imap::imap_proto::RequestId,
-    operation: &str,
-) -> Result<Vec<u32>> {
-    use async_imap::imap_proto::{MailboxDatum, Response, Status};
-
     let mut uids = Vec::new();
-    loop {
-        let response = sess
-            .read_response()
-            .await
-            .ok_or_else(|| {
-                PebbleError::Network(format!(
-                    "{operation} failed: connection closed before the server finished"
-                ))
-            })?
-            .map_err(|e| PebbleError::Network(format!("{operation} failed: {e}")))?;
-        match response.parsed() {
-            Response::MailboxData(MailboxDatum::Search(found)) => uids.extend_from_slice(found),
-            Response::Done {
-                tag: done_tag,
-                status,
-                information,
-                ..
-            } if done_tag == tag => {
-                if *status == Status::Ok {
-                    break;
-                }
-                return Err(PebbleError::Network(format!(
-                    "{operation} failed: server replied {status:?}: {}",
-                    information.as_deref().unwrap_or("")
-                )));
-            }
-            // Untagged EXISTS/EXPUNGE/FETCH and leftovers of an earlier,
-            // abandoned command carry nothing this search needs.
-            _ => {}
+    run_accepted(sess, operation, &command, |response| {
+        if let Response::MailboxData(MailboxDatum::Search(found)) = response {
+            uids.extend_from_slice(found);
         }
-    }
+    })
+    .await?;
     uids.sort_unstable();
     uids.dedup();
     Ok(uids)
@@ -265,72 +345,27 @@ pub(super) struct FetchReply {
     pub(super) refusal: Option<String>,
 }
 
-/// `FETCH` / `UID FETCH` that tells a complete reply from a cut-off one.
-///
-/// async-imap's `fetch` streams end the same way on the tagged OK, on a
-/// tagged NO/BAD and when the connection closes, so a dropped or refused
-/// FETCH looks like "these messages do not exist". Here a closed connection
-/// is an error, and a refusal is reported next to what did arrive.
+/// `FETCH` / `UID FETCH` that tells a complete reply from a cut-off or
+/// refused one (see [`run_strict`]). A refusal is reported next to what did
+/// arrive.
 pub(super) async fn fetch_strict(
     sess: &mut ImapSession,
     operation: &str,
     command: &str,
 ) -> Result<FetchReply> {
-    let tag = with_imap_timeout(
-        operation,
-        IMAP_COMMAND_TIMEOUT_SECS,
-        sess.run_command(command),
-    )
-    .await?;
-    let reply = read_fetch_response(sess, &tag, operation);
-    match tokio::time::timeout(Duration::from_secs(IMAP_COMMAND_TIMEOUT_SECS), reply).await {
-        Ok(result) => result,
-        Err(_) => Err(imap_timeout_error(
-            &format!("{operation} collect"),
-            IMAP_COMMAND_TIMEOUT_SECS,
-        )),
-    }
-}
+    use async_imap::imap_proto::Response;
 
-async fn read_fetch_response(
-    sess: &mut ImapSession,
-    tag: &async_imap::imap_proto::RequestId,
-    operation: &str,
-) -> Result<FetchReply> {
-    use async_imap::imap_proto::{Response, Status};
-
-    let mut reply = FetchReply::default();
-    loop {
-        let response = sess
-            .read_response()
-            .await
-            .ok_or_else(|| {
-                PebbleError::Network(format!(
-                    "{operation} failed: connection closed before the server finished"
-                ))
-            })?
-            .map_err(|e| PebbleError::Network(format!("{operation} failed: {e}")))?;
-        match response.parsed() {
-            Response::Fetch(_, attributes) => reply.messages.push(fetched_message(attributes)),
-            Response::Done {
-                tag: done_tag,
-                status,
-                information,
-                ..
-            } if done_tag == tag => {
-                if *status != Status::Ok {
-                    let refusal = format!(
-                        "server replied {status:?}: {}",
-                        information.as_deref().unwrap_or("")
-                    );
-                    tracing::warn!("{operation} refused: {refusal}");
-                    reply.refusal = Some(refusal);
-                }
-                return Ok(reply);
-            }
-            _ => {}
+    let mut messages = Vec::new();
+    let refusal = run_strict(sess, operation, command, |response| {
+        if let Response::Fetch(_, attributes) = response {
+            messages.push(fetched_message(attributes));
         }
+    })
+    .await?;
+    if let Some(refusal) = &refusal {
+        tracing::warn!("{operation} refused: {refusal}");
     }
+    Ok(FetchReply { messages, refusal })
 }
 
 fn fetched_message(

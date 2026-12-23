@@ -21,7 +21,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_imap::{types::NameAttribute, Client};
-use futures::TryStreamExt;
 use pebble_core::{new_id, Folder, FolderRole, FolderType, PebbleError, Result};
 use serde::de::Deserializer;
 use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -54,14 +53,14 @@ pub enum ConnectionSecurity {
 }
 
 /// Optional SOCKS5 proxy configuration.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProxyConfig {
     pub host: String,
     pub port: u16,
 }
 
 /// Configuration for an IMAP connection.
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, PartialEq, serde::Serialize)]
 pub struct ImapConfig {
     pub host: String,
     pub port: u16,

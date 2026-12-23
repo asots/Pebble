@@ -8,34 +8,17 @@ impl ImapProvider {
             .as_mut()
             .ok_or_else(|| PebbleError::Network("Not connected".to_string()))?;
 
-        let mailboxes: Vec<(String, Option<String>, Vec<NameAttribute<'static>>)> = {
-            let stream = sess
-                .list(None, Some("*"))
-                .await
-                .map_err(|e| PebbleError::Network(format!("LIST failed: {e}")))?;
-            stream
-                .map_ok(|n| {
-                    let attributes = n
-                        .attributes()
-                        .iter()
-                        .cloned()
-                        .map(NameAttribute::into_owned)
-                        .collect();
-                    (
-                        n.name().to_string(),
-                        n.delimiter().map(str::to_owned),
-                        attributes,
-                    )
-                })
-                .try_collect()
-                .await
-                .map_err(|e| PebbleError::Network(format!("LIST collect: {e}")))?
-        };
+        let mailboxes = list_strict(sess, "*").await?;
 
         let mut folders: Vec<Folder> = mailboxes
             .into_iter()
-            .filter(|(_, _, attributes)| should_sync_listed_mailbox(attributes))
-            .map(|(raw_name, delimiter, attributes)| {
+            .filter(|mailbox| should_sync_listed_mailbox(&mailbox.attributes))
+            .map(|mailbox| {
+                let ListedMailbox {
+                    name: raw_name,
+                    delimiter,
+                    attributes,
+                } = mailbox;
                 // Decode IMAP Modified UTF-7 folder name to UTF-8
                 let display_name = utf7_imap::decode_utf7_imap(raw_name.clone());
                 let role = detect_folder_role_from_attributes(&attributes)

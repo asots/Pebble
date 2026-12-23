@@ -19,52 +19,35 @@ impl ImapProvider {
         let session = guard
             .as_mut()
             .ok_or_else(|| PebbleError::Network("Not connected".into()))?;
-        let names: Vec<_> = session
-            .list(Some(""), Some("*"))
-            .await
-            .map_err(|e| PebbleError::Network(format!("LIST failed: {e}")))?
-            .try_collect()
-            .await
-            .map_err(|e| PebbleError::Network(format!("LIST failed: {e}")))?;
+        let names = list_strict(session, "*").await?;
         Ok(names
             .iter()
             .map(|n| ImapFolderParent {
-                remote_id: n.name().into(),
-                name: decode_folder_name(n.name()),
-                delimiter: n.delimiter().map(str::to_owned),
-                selectable: should_sync_listed_mailbox(n.attributes()),
-                is_system: detect_folder_role_from_attributes(n.attributes()).is_some()
-                    || detect_folder_role(&decode_folder_name(n.name())).is_some()
-                    || n.attributes()
+                remote_id: n.name.clone(),
+                name: decode_folder_name(&n.name),
+                delimiter: n.delimiter.clone(),
+                selectable: should_sync_listed_mailbox(&n.attributes),
+                is_system: detect_folder_role_from_attributes(&n.attributes).is_some()
+                    || detect_folder_role(&decode_folder_name(&n.name)).is_some()
+                    || n.attributes
                         .iter()
                         .any(|a| matches!(a, NameAttribute::All | NameAttribute::Flagged)),
             })
             .collect())
     }
     pub async fn folder_delimiter(&self, mailbox: Option<&str>) -> Result<Option<String>> {
-        if mailbox.is_some_and(|name| name.contains(['\r', '\n', '\0'])) {
-            return Err(PebbleError::Validation("Invalid mailbox name".into()));
-        }
-        // async-imap quotes the reference but expects a wire-format pattern.
-        // None emits the required empty quoted string for the namespace root.
-        let pattern =
-            mailbox.map(|name| format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\"")));
+        // The empty pattern asks for the delimiter of the namespace root.
+        let pattern = quoted(mailbox.unwrap_or(""))?;
         let mut guard = self.session.lock().await;
         let sess = guard
             .as_mut()
             .ok_or_else(|| PebbleError::Network("Not connected".into()))?;
-        let names: Vec<_> = sess
-            .list(Some(""), pattern.as_deref())
-            .await
-            .map_err(|e| PebbleError::Network(format!("LIST failed: {e}")))?
-            .try_collect()
-            .await
-            .map_err(|e| PebbleError::Network(format!("LIST failed: {e}")))?;
+        let names = list_strict(sess, &pattern).await?;
         let name = names
             .iter()
-            .find(|name| mailbox.is_none_or(|mailbox| name.name() == mailbox))
+            .find(|name| mailbox.is_none_or(|mailbox| name.name == mailbox))
             .ok_or_else(|| PebbleError::Validation("Mailbox namespace not found".into()))?;
-        Ok(name.delimiter().map(str::to_owned))
+        Ok(name.delimiter.clone())
     }
 
     pub async fn create_folder(&self, remote_name: &str) -> Result<()> {

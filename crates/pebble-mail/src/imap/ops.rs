@@ -9,61 +9,23 @@ impl ImapProvider {
         is_read: Option<bool>,
         is_starred: Option<bool>,
     ) -> Result<()> {
-        let uid_str = uid.to_string();
-
         let mut guard = self.session.lock().await;
         let sess = guard
             .as_mut()
             .ok_or_else(|| PebbleError::Network("Not connected".to_string()))?;
 
-        macro_rules! do_store {
-            ($s:expr) => {{
-                select_mailbox($s, mailbox).await?;
-
-                if let Some(read) = is_read {
-                    let flag_cmd = if read {
-                        format!("+FLAGS (\\Seen)")
-                    } else {
-                        format!("-FLAGS (\\Seen)")
-                    };
-                    let store_result = with_imap_timeout(
-                        "STORE \\Seen",
-                        IMAP_COMMAND_TIMEOUT_SECS,
-                        $s.uid_store(&uid_str, &flag_cmd),
-                    )
-                    .await?;
-                    let _: Vec<async_imap::types::Fetch> = with_imap_timeout(
-                        "STORE \\Seen collect",
-                        IMAP_COMMAND_TIMEOUT_SECS,
-                        store_result.try_collect(),
-                    )
-                    .await?;
-                }
-
-                if let Some(starred) = is_starred {
-                    let flag_cmd = if starred {
-                        format!("+FLAGS (\\Flagged)")
-                    } else {
-                        format!("-FLAGS (\\Flagged)")
-                    };
-                    let store_result = with_imap_timeout(
-                        "STORE \\Flagged",
-                        IMAP_COMMAND_TIMEOUT_SECS,
-                        $s.uid_store(&uid_str, &flag_cmd),
-                    )
-                    .await?;
-                    let _: Vec<async_imap::types::Fetch> = with_imap_timeout(
-                        "STORE \\Flagged collect",
-                        IMAP_COMMAND_TIMEOUT_SECS,
-                        store_result.try_collect(),
-                    )
-                    .await?;
-                }
-            }};
+        select_mailbox(sess, mailbox).await?;
+        for (flag, value) in [("\\Seen", is_read), ("\\Flagged", is_starred)] {
+            let Some(set) = value else { continue };
+            let sign = if set { '+' } else { '-' };
+            run_accepted(
+                sess,
+                &format!("STORE {flag}"),
+                &format!("UID STORE {uid} {sign}FLAGS ({flag})"),
+                |_| {},
+            )
+            .await?;
         }
-
-        do_store!(sess);
-
         Ok(())
     }
 
@@ -95,114 +57,49 @@ impl ImapProvider {
         dest_mailbox: &str,
         message_id_header: Option<&str>,
     ) -> Result<()> {
-        let uid_str = uid.to_string();
-
         let mut guard = self.session.lock().await;
         let sess = guard
             .as_mut()
             .ok_or_else(|| PebbleError::Network("Not connected".to_string()))?;
 
-        macro_rules! do_move {
-            ($s:expr) => {{
-                select_mailbox($s, source_mailbox).await?;
+        let destination = quoted(dest_mailbox)?;
+        select_mailbox(sess, source_mailbox).await?;
 
-                // Try MOVE extension first
-                match with_imap_timeout(
-                    "UID MOVE",
-                    IMAP_COMMAND_TIMEOUT_SECS,
-                    $s.uid_mv(&uid_str, dest_mailbox),
-                )
-                .await
-                {
-                    Ok(_) => {
-                        debug!(
-                            "MOVE UID {} from {} to {} succeeded",
-                            uid, source_mailbox, dest_mailbox
-                        );
-                    }
-                    Err(_move_err) => {
-                        // Fallback: COPY + flag Deleted + EXPUNGE
-                        debug!(
-                            "MOVE not supported, falling back to COPY+DELETE for UID {}",
-                            uid
-                        );
+        // Try the MOVE extension first. Only a refusal means that it is not
+        // supported; after a lost connection the move may have happened.
+        let command = format!("UID MOVE {uid} {destination}");
+        let Some(refusal) = run_strict(sess, "UID MOVE", &command, |_| {}).await? else {
+            debug!("MOVE UID {uid} from {source_mailbox} to {dest_mailbox} succeeded");
+            return Ok(());
+        };
+        debug!("MOVE refused ({refusal}), falling back to COPY+DELETE for UID {uid}");
 
-                        // Idempotency: on retry after a partial COPY/EXPUNGE
-                        // failure the destination may already hold a copy (COPY
-                        // preserves the Message-ID header). Search the dest and
-                        // skip COPY if a match is found, so a retried move does
-                        // not create duplicates. Any error here is treated as
-                        // "no match" (fall through to COPY) — never block the move.
-                        let mut already_copied = false;
-                        if let Some(h) = message_id_header {
-                            if !h.is_empty() {
-                                let criteria = format!(
-                                    "HEADER \"Message-ID\" \"{}\"",
-                                    h.replace('\\', "\\\\").replace('"', "\\\"")
-                                );
-                                let dest_selected = select_mailbox($s, dest_mailbox).await.is_ok();
-                                if dest_selected {
-                                    already_copied = match uid_search_strict(
-                                        $s,
-                                        "UID SEARCH",
-                                        criteria.as_str(),
-                                    )
-                                    .await
-                                    {
-                                        Ok(hits) => hits.into_iter().next().is_some(),
-                                        Err(_) => false,
-                                    };
-                                }
-                            }
-                        }
-
-                        // Re-select source (restores selection after the dest
-                        // search above and in case the MOVE attempt changed state).
-                        select_mailbox($s, source_mailbox).await?;
-
-                        if !already_copied {
-                            with_imap_timeout(
-                                "UID COPY",
-                                IMAP_COMMAND_TIMEOUT_SECS,
-                                $s.uid_copy(&uid_str, dest_mailbox),
-                            )
-                            .await?;
-                        }
-
-                        let store_result = with_imap_timeout(
-                            "STORE \\Deleted",
-                            IMAP_COMMAND_TIMEOUT_SECS,
-                            $s.uid_store(&uid_str, "+FLAGS (\\Deleted)"),
-                        )
-                        .await?;
-                        let _: Vec<async_imap::types::Fetch> = with_imap_timeout(
-                            "STORE \\Deleted collect",
-                            IMAP_COMMAND_TIMEOUT_SECS,
-                            store_result.try_collect(),
-                        )
-                        .await?;
-
-                        let expunge_result =
-                            with_imap_timeout("EXPUNGE", IMAP_COMMAND_TIMEOUT_SECS, $s.expunge())
-                                .await?;
-                        let _: Vec<u32> = with_imap_timeout(
-                            "EXPUNGE collect",
-                            IMAP_COMMAND_TIMEOUT_SECS,
-                            expunge_result.try_collect(),
-                        )
-                        .await?;
-
-                        debug!(
-                            "COPY+DELETE UID {} from {} to {} succeeded",
-                            uid, source_mailbox, dest_mailbox
-                        );
-                    }
-                }
-            }};
+        // Idempotency: on retry after a partial COPY/EXPUNGE failure the
+        // destination may already hold a copy (COPY preserves the Message-ID
+        // header). Search the dest and skip COPY if a match is found, so a
+        // retried move does not create duplicates. Any error here is treated
+        // as "no match" (fall through to COPY) — never block the move.
+        let mut already_copied = false;
+        if let Some(header) = message_id_header.filter(|header| !header.is_empty()) {
+            let criteria = format!(
+                "HEADER \"Message-ID\" \"{}\"",
+                header.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            if select_mailbox(sess, dest_mailbox).await.is_ok() {
+                already_copied = uid_search_strict(sess, "UID SEARCH", criteria.as_str())
+                    .await
+                    .is_ok_and(|hits| !hits.is_empty());
+            }
+            // Restore the selection.
+            select_mailbox(sess, source_mailbox).await?;
         }
 
-        do_move!(sess);
-
+        if !already_copied {
+            let command = format!("UID COPY {uid} {destination}");
+            run_accepted(sess, "UID COPY", &command, |_| {}).await?;
+        }
+        flag_deleted_and_expunge(sess, uid).await?;
+        debug!("COPY+DELETE UID {uid} from {source_mailbox} to {dest_mailbox} succeeded");
         Ok(())
     }
 
@@ -238,45 +135,14 @@ impl ImapProvider {
 
     /// Delete a message by UID: flag as \Deleted and EXPUNGE.
     pub async fn delete_message(&self, mailbox: &str, uid: u32) -> Result<()> {
-        let uid_str = uid.to_string();
-
         let mut guard = self.session.lock().await;
         let sess = guard
             .as_mut()
             .ok_or_else(|| PebbleError::Network("Not connected".to_string()))?;
 
-        macro_rules! do_delete {
-            ($s:expr) => {{
-                select_mailbox($s, mailbox).await?;
-
-                let store_result = with_imap_timeout(
-                    "STORE \\Deleted",
-                    IMAP_COMMAND_TIMEOUT_SECS,
-                    $s.uid_store(&uid_str, "+FLAGS (\\Deleted)"),
-                )
-                .await?;
-                let _: Vec<async_imap::types::Fetch> = with_imap_timeout(
-                    "STORE \\Deleted collect",
-                    IMAP_COMMAND_TIMEOUT_SECS,
-                    store_result.try_collect(),
-                )
-                .await?;
-
-                let expunge_result =
-                    with_imap_timeout("EXPUNGE", IMAP_COMMAND_TIMEOUT_SECS, $s.expunge()).await?;
-                let _: Vec<u32> = with_imap_timeout(
-                    "EXPUNGE collect",
-                    IMAP_COMMAND_TIMEOUT_SECS,
-                    expunge_result.try_collect(),
-                )
-                .await?;
-
-                debug!("Deleted UID {} from {}", uid, mailbox);
-            }};
-        }
-
-        do_delete!(sess);
-
+        select_mailbox(sess, mailbox).await?;
+        flag_deleted_and_expunge(sess, uid).await?;
+        debug!("Deleted UID {uid} from {mailbox}");
         Ok(())
     }
 
@@ -509,4 +375,11 @@ impl ImapProvider {
         }
         Ok(())
     }
+}
+
+/// Remove a message from the selected mailbox.
+async fn flag_deleted_and_expunge(sess: &mut ImapSession, uid: u32) -> Result<()> {
+    let command = format!("UID STORE {uid} +FLAGS (\\Deleted)");
+    run_accepted(sess, "STORE \\Deleted", &command, |_| {}).await?;
+    run_accepted(sess, "EXPUNGE", "EXPUNGE", |_| {}).await
 }
