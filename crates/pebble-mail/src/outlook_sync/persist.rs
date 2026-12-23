@@ -1,5 +1,35 @@
 use super::*;
 
+/// Threads new messages as they are written; see [`MessageBatchObserver`].
+#[derive(Clone)]
+struct OutlookThreads {
+    /// `message_id_header -> thread_id`
+    mappings: HashMap<String, String>,
+}
+
+impl OutlookThreads {
+    fn record(&mut self, message: &Message) {
+        if let (Some(mid), Some(tid)) = (&message.message_id_header, &message.thread_id) {
+            self.mappings.insert(mid.clone(), tid.clone());
+        }
+    }
+}
+
+impl MessageBatchObserver for OutlookThreads {
+    fn before_write(&mut self, message: &mut Message) {
+        // Prefer Graph's conversationId so arrival order cannot split a
+        // conversation; fall back to header threading without one.
+        message.thread_id = Some(
+            provider_thread_id(OUTLOOK_THREAD_NAMESPACE, message.thread_id.as_deref())
+                .unwrap_or_else(|| compute_thread_id(message, &self.mappings)),
+        );
+    }
+
+    fn after_write(&mut self, message: &Message) {
+        self.record(message);
+    }
+}
+
 impl OutlookSyncWorker {
     pub(super) async fn persist_folder_messages_with_attachment_fetch<F, Fut>(
         &self,
@@ -59,16 +89,26 @@ impl OutlookSyncWorker {
         };
 
         let account_id = self.base.account_id.clone();
-        let mut thread_mappings = blocking_store(&self.base.store, move |store| {
+        let mappings = blocking_store(&self.base.store, move |store| {
             Ok(store
                 .get_thread_mappings_for_refs(&account_id, &ref_ids)
                 .unwrap_or_default())
         })
         .await
         .unwrap_or_default();
+        let mut threads = OutlookThreads { mappings };
         let mut failure_count = 0;
+        let mut batcher = MessageBatcher::new();
 
         for msg in &messages {
+            // Updates are written one by one, and attachments come over the
+            // network. Store what is ready first, to keep the order and not
+            // to hold messages back during a download.
+            if msg.has_attachments || existing.contains_key(&msg.remote_id) {
+                failure_count += self
+                    .store_new_batch(batcher.take(), &mut threads, notify_new)
+                    .await;
+            }
             if let Some(local_id) = existing.get(&msg.remote_id) {
                 let current = match self.base.store.get_message(local_id) {
                     Ok(Some(current)) => current,
@@ -185,9 +225,7 @@ impl OutlookSyncWorker {
                     }
                 }
 
-                if let (Some(mid), Some(tid)) = (&updated.message_id_header, &updated.thread_id) {
-                    thread_mappings.insert(mid.clone(), tid.clone());
-                }
+                threads.record(&updated);
                 // Update of an already-stored message: re-index only; never
                 // surface as new mail or re-run user rules on it.
                 let updated_id = updated.id.clone();
@@ -202,15 +240,6 @@ impl OutlookSyncWorker {
                 continue;
             }
 
-            let mut msg = msg.clone();
-            // Prefer Graph's conversationId so arrival order cannot split a
-            // conversation; fall back to header threading without one.
-            msg.thread_id = Some(
-                provider_thread_id(OUTLOOK_THREAD_NAMESPACE, msg.thread_id.as_deref())
-                    .unwrap_or_else(|| compute_thread_id(&msg, &thread_mappings)),
-            );
-
-            let folder_ids = vec![folder.id.clone()];
             let attachments = if msg.has_attachments {
                 match fetch_attachments(msg.remote_id.clone()).await {
                     Ok(attachments) => attachments,
@@ -226,33 +255,47 @@ impl OutlookSyncWorker {
             } else {
                 Vec::new()
             };
-            if let Err(e) = store_new_message_with_attachments_atomically(
-                Arc::clone(&self.base.store),
-                self.base.attachments_dir.clone(),
-                msg.clone(),
-                folder_ids.clone(),
-                attachments,
-            )
-            .await
-            {
-                warn!("Failed to store Outlook message atomically: {e}");
-                failure_count += 1;
-                continue;
-            }
-
-            if let (Some(mid), Some(tid)) = (&msg.message_id_header, &msg.thread_id) {
-                thread_mappings.insert(mid.clone(), tid.clone());
-            }
-
-            self.base.emit_message(StoredMessage {
+            let ready = batcher.push(NewMessage {
                 message: msg.clone(),
-                folder_ids,
-                notify: notify_new,
-                reconciliation: false,
-                signals: Default::default(),
+                folder_ids: vec![folder.id.clone()],
+                attachments,
+                context: (),
             });
+            failure_count += self.store_new_batch(ready, &mut threads, notify_new).await;
         }
+        failure_count += self
+            .store_new_batch(batcher.take(), &mut threads, notify_new)
+            .await;
 
+        failure_count
+    }
+
+    /// Write one batch of new messages and announce what was committed.
+    /// Returns the number of messages that failed.
+    async fn store_new_batch(
+        &self,
+        batch: Vec<NewMessage<()>>,
+        threads: &mut OutlookThreads,
+        notify_new: bool,
+    ) -> u32 {
+        let mut failure_count = 0;
+        for stored in
+            store_new_messages(&self.base.store, &self.base.attachments_dir, batch, threads).await
+        {
+            match stored.result {
+                Ok((message, folder_ids)) => self.base.emit_message(StoredMessage {
+                    message,
+                    folder_ids,
+                    notify: notify_new,
+                    reconciliation: false,
+                    signals: Default::default(),
+                }),
+                Err(e) => {
+                    warn!("Failed to store Outlook message atomically: {e}");
+                    failure_count += 1;
+                }
+            }
+        }
         failure_count
     }
 

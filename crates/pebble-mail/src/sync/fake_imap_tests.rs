@@ -38,6 +38,8 @@ struct FakeMailbox {
     modseq: u64,
     /// MODSEQ of messages changed after the start; the rest are at 1.
     changed_at: HashMap<u32, u64>,
+    /// Another client reads this message while its body is downloaded.
+    read_during_download: Option<u32>,
 }
 
 impl FakeMailbox {
@@ -320,12 +322,18 @@ async fn serve(listener: TcpListener, mailbox: Shared) {
                 let (hang_up, refuse, response) = {
                     let mut mailbox = mailbox.lock().unwrap();
                     mailbox.commands.push(command.to_string());
+                    let response = respond(&mut mailbox, command);
+                    if upper.contains("BODY.PEEK[]") {
+                        if let Some(uid) = mailbox.read_during_download.take() {
+                            mailbox.mark_seen_elsewhere(uid);
+                        }
+                    }
                     let matches =
                         |prefix: Option<&str>| prefix.is_some_and(|p| upper.starts_with(p));
                     (
                         matches(mailbox.hang_up_on),
                         matches(mailbox.refuse),
-                        respond(&mut mailbox, command),
+                        response,
                     )
                 };
                 if hang_up {
@@ -1195,6 +1203,317 @@ async fn reconcile_restores_soft_deleted_messages_the_server_still_has() {
         .filter(|c| c.starts_with("UID SEARCH"))
         .count();
     assert_eq!(searches_before, searches_after);
+    let _ = worker.provider.disconnect().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn inbox_folder(store: &Store) -> pebble_core::Folder {
+    store
+        .list_folders("acct")
+        .unwrap()
+        .into_iter()
+        .find(|folder| folder.role == Some(pebble_core::FolderRole::Inbox))
+        .expect("inbox folder")
+}
+
+/// Every message FETCH made so far, without the UID set.
+fn fetch_items(mailbox: &Shared) -> Vec<String> {
+    mailbox
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .filter(|command| command.starts_with("UID FETCH"))
+        .map(|command| command.splitn(4, ' ').nth(3).unwrap().to_string())
+        .collect()
+}
+
+/// Size and flags share one FETCH per page; after it only bodies are
+/// fetched, one FETCH per batch of 50.
+#[tokio::test]
+async fn new_messages_cost_one_info_fetch_plus_one_fetch_per_body_batch() {
+    let mut on_server = messages(1..=120);
+    on_server[6].seen = true;
+    on_server[110].seen = true;
+    let mailbox: Shared = Arc::new(StdMutex::new(FakeMailbox {
+        uid_validity: 7,
+        messages: on_server,
+        ..Default::default()
+    }));
+    let port = start_fake_imap(Arc::clone(&mailbox)).await;
+    let store = harness_store();
+    let dir = tempfile_dir();
+    let (message_tx, mut message_rx) = mpsc::unbounded_channel();
+    let worker = harness_worker(port, Arc::clone(&store), &dir).with_message_tx(message_tx);
+    worker.provider.connect().await.unwrap();
+    worker.initial_sync().await.unwrap();
+
+    assert_eq!(
+        fetch_items(&mailbox),
+        vec![
+            "(UID FLAGS RFC822.SIZE)",
+            "(UID BODY.PEEK[])",
+            "(UID BODY.PEEK[])",
+            "(UID BODY.PEEK[])",
+        ]
+    );
+    let stored = store
+        .list_messages_by_folder(&inbox_folder(&store).id, 200, 0)
+        .unwrap();
+    assert_eq!(stored.len(), 120);
+    let mut read: Vec<&str> = stored
+        .iter()
+        .filter(|message| message.is_read)
+        .map(|message| message.subject.as_str())
+        .collect();
+    read.sort_unstable();
+    assert_eq!(read, vec!["Message 111", "Message 7"]);
+    // Announced once each, in the order they were downloaded.
+    let mut announced = Vec::new();
+    while let Ok(event) = message_rx.try_recv() {
+        announced.push(event.message.remote_id.parse::<u32>().unwrap());
+    }
+    assert_eq!(announced, (1..=120).collect::<Vec<_>>());
+    let _ = worker.provider.disconnect().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Flags are best effort: a server that refuses the combined FETCH still
+/// gets synced, with every message unread.
+#[tokio::test]
+async fn refused_flags_do_not_fail_the_sync() {
+    let mut on_server = messages(1..=2);
+    on_server[0].seen = true;
+    let mailbox: Shared = Arc::new(StdMutex::new(FakeMailbox {
+        uid_validity: 7,
+        messages: on_server,
+        refuse: Some("UID FETCH 1:2 (UID FLAGS"),
+        ..Default::default()
+    }));
+    let port = start_fake_imap(Arc::clone(&mailbox)).await;
+    let store = harness_store();
+    let dir = tempfile_dir();
+    let worker = harness_worker(port, Arc::clone(&store), &dir);
+    worker.provider.connect().await.unwrap();
+    worker.initial_sync().await.unwrap();
+
+    assert_eq!(
+        fetch_items(&mailbox),
+        vec![
+            "(UID FLAGS RFC822.SIZE)",
+            "(UID RFC822.SIZE)",
+            "(UID BODY.PEEK[])",
+        ]
+    );
+    assert_eq!(inbox_subjects(&store), vec!["Message 1", "Message 2"]);
+    assert!(!inbox_message(&store, "Message 1").is_read);
+    let _ = worker.provider.disconnect().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Flags are read before the bodies, so a message read elsewhere during the
+/// download is stored unread. The next reconcile must still see that change,
+/// also when it only asks for what changed since the last MODSEQ.
+#[tokio::test]
+async fn mail_read_elsewhere_during_its_download_is_corrected_by_reconcile() {
+    for condstore in [true, false] {
+        let mailbox: Shared = Arc::new(StdMutex::new(FakeMailbox {
+            uid_validity: 7,
+            messages: messages(1..=2),
+            condstore,
+            ..Default::default()
+        }));
+        let port = start_fake_imap(Arc::clone(&mailbox)).await;
+        let store = harness_store();
+        let dir = tempfile_dir();
+        let worker = harness_worker(port, Arc::clone(&store), &dir);
+        worker.provider.connect().await.unwrap();
+        worker.initial_sync().await.unwrap();
+        let inbox = inbox_folder(&store);
+        // Records the MODSEQ that later passes start from.
+        worker.reconcile_folder(&inbox).await.unwrap();
+
+        {
+            let mut mailbox = mailbox.lock().unwrap();
+            mailbox.messages.extend(messages(3..=3));
+            mailbox.read_during_download = Some(3);
+        }
+        worker.poll_new_messages().await.unwrap();
+        assert!(!inbox_message(&store, "Message 3").is_read);
+
+        // Too fresh to touch, and not forgotten because of that.
+        worker.reconcile_folder(&inbox).await.unwrap();
+        age_stored_messages(&store).await;
+        worker.reconcile_folder(&inbox).await.unwrap();
+
+        assert!(
+            inbox_message(&store, "Message 3").is_read,
+            "condstore {condstore}, commands: {:#?}",
+            mailbox.lock().unwrap().commands
+        );
+        assert!(!inbox_message(&store, "Message 2").is_read);
+        let _ = worker.provider.disconnect().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn threaded_message(uid: u32, headers: &str) -> FakeMessage {
+    let mut raw = headers.as_bytes().to_vec();
+    raw.extend(raw_message(uid, &format!("Message {uid}")));
+    FakeMessage {
+        uid,
+        seen: false,
+        raw,
+    }
+}
+
+async fn execute_batch(store: &Arc<Store>, sql: &'static str) {
+    store
+        .with_write_async(move |conn| Ok(conn.execute_batch(sql)?))
+        .await
+        .unwrap();
+}
+
+/// One message of a batch cannot be stored: only that one fails, and its
+/// reply must not land in a thread that only the lost message pointed to.
+/// The retry stores it and joins the conversation.
+#[tokio::test]
+async fn a_message_that_cannot_be_stored_fails_alone_and_is_retried() {
+    // 3 replies to 2, which replies to 1. 4 is unrelated.
+    let mailbox: Shared = Arc::new(StdMutex::new(FakeMailbox {
+        uid_validity: 7,
+        messages: vec![
+            threaded_message(1, ""),
+            threaded_message(2, "In-Reply-To: <m1@fake.test>\r\n"),
+            threaded_message(3, "In-Reply-To: <m2@fake.test>\r\n"),
+            threaded_message(4, ""),
+        ],
+        ..Default::default()
+    }));
+    let port = start_fake_imap(Arc::clone(&mailbox)).await;
+    let store = harness_store();
+    execute_batch(
+        &store,
+        "CREATE TRIGGER fail_uid_2 BEFORE INSERT ON message_folders
+         WHEN (SELECT remote_id FROM messages WHERE id = NEW.message_id) = '2'
+         BEGIN SELECT RAISE(ABORT, 'injected store failure'); END;",
+    )
+    .await;
+    let dir = tempfile_dir();
+    let (message_tx, mut message_rx) = mpsc::unbounded_channel();
+    let worker = harness_worker(port, Arc::clone(&store), &dir).with_message_tx(message_tx);
+    worker.provider.connect().await.unwrap();
+    worker.initial_sync().await.unwrap();
+
+    let inbox = inbox_folder(&store);
+    let thread_of = |subject: &str| {
+        let id = inbox_message(&store, subject).id;
+        store.get_message(&id).unwrap().unwrap().thread_id.unwrap()
+    };
+    assert_eq!(
+        inbox_subjects(&store),
+        vec!["Message 1", "Message 3", "Message 4"]
+    );
+    assert_eq!(thread_of("Message 1"), "<m1@fake.test>");
+    assert_eq!(thread_of("Message 3"), "<m2@fake.test>");
+    let failure = store
+        .get_sync_failure("acct", &inbox.id, "2")
+        .unwrap()
+        .expect("the failure is recorded");
+    assert!(failure.reason.contains("injected store failure"));
+    let cursor = worker
+        .stored_imap_folder_cursor_async(&inbox)
+        .await
+        .unwrap();
+    assert_eq!(cursor.retry_uids, vec![2]);
+    let mut announced = Vec::new();
+    while let Ok(event) = message_rx.try_recv() {
+        announced.push(event.message.remote_id);
+    }
+    assert_eq!(announced, vec!["1", "3", "4"]);
+
+    execute_batch(&store, "DROP TRIGGER fail_uid_2").await;
+    worker.poll_new_messages().await.unwrap();
+
+    assert_eq!(inbox_subjects(&store).len(), 4);
+    assert_eq!(thread_of("Message 2"), "<m1@fake.test>");
+    assert_eq!(thread_of("Message 3"), "<m1@fake.test>");
+    assert!(!store
+        .has_sync_failures_for_folder("acct", &inbox.id)
+        .unwrap());
+    let _ = worker.provider.disconnect().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The commit itself fails: nothing is announced, and every message of the
+/// batch is queued for retry instead of being skipped by the cursor.
+#[tokio::test]
+async fn a_failed_commit_queues_the_whole_batch_for_retry() {
+    let mailbox: Shared = Arc::new(StdMutex::new(FakeMailbox {
+        uid_validity: 7,
+        messages: messages(1..=3),
+        ..Default::default()
+    }));
+    let port = start_fake_imap(Arc::clone(&mailbox)).await;
+    let store = harness_store();
+    // A deferred foreign key is only checked by COMMIT.
+    execute_batch(
+        &store,
+        "CREATE TABLE commit_guard (
+             id TEXT REFERENCES accounts(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER fail_commit AFTER INSERT ON messages WHEN NEW.remote_id = '2'
+         BEGIN INSERT INTO commit_guard VALUES ('no-such-account'); END;",
+    )
+    .await;
+    let dir = tempfile_dir();
+    let (message_tx, mut message_rx) = mpsc::unbounded_channel();
+    let worker = harness_worker(port, Arc::clone(&store), &dir).with_message_tx(message_tx);
+    worker.provider.connect().await.unwrap();
+    worker.initial_sync().await.unwrap();
+
+    let inbox = inbox_folder(&store);
+    assert!(inbox_subjects(&store).is_empty());
+    assert!(message_rx.try_recv().is_err());
+    let cursor = worker
+        .stored_imap_folder_cursor_async(&inbox)
+        .await
+        .unwrap();
+    assert_eq!(cursor.retry_uids, vec![1, 2, 3]);
+
+    execute_batch(&store, "DROP TRIGGER fail_commit").await;
+    worker.poll_new_messages().await.unwrap();
+    assert_eq!(inbox_subjects(&store).len(), 3);
+    let _ = worker.provider.disconnect().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The connection drops in the FETCH that sizes new messages. async-imap
+/// reports that as an empty result; it must not pass for "nothing to
+/// download", or the cursor would move past mail that was never stored.
+#[tokio::test]
+async fn a_connection_dropped_while_sizing_does_not_skip_mail() {
+    let (mailbox, store, worker, dir, inbox) = synced_harness(2).await;
+    {
+        let mut mailbox = mailbox.lock().unwrap();
+        mailbox.messages.extend(messages(3..=3));
+        mailbox.hang_up_on = Some("UID FETCH 3 (UID FLAGS");
+    }
+
+    let result = worker.sync_imap_folder_with_cursor(&inbox, None).await;
+
+    assert!(result.is_err());
+    let cursor = worker
+        .stored_imap_folder_cursor_async(&inbox)
+        .await
+        .unwrap();
+    assert_eq!(cursor.last_uid, Some(2));
+
+    mailbox.lock().unwrap().hang_up_on = None;
+    worker.poll_new_messages().await.unwrap();
+    assert_eq!(
+        inbox_subjects(&store),
+        vec!["Message 1", "Message 2", "Message 3"]
+    );
     let _ = worker.provider.disconnect().await;
     let _ = std::fs::remove_dir_all(dir);
 }
