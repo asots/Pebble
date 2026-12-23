@@ -1366,3 +1366,234 @@ async fn outlook_page_stores_and_announces_new_messages_in_order() {
     );
     let _ = std::fs::remove_dir_all(attachments_dir);
 }
+
+/// How a change to a stored message with one attachment is applied.
+struct ChangedWithAttachment {
+    failures: u32,
+    downloads: usize,
+    stored: Message,
+    before: Vec<Attachment>,
+    after: Vec<Attachment>,
+    /// Contents of the files in `after`.
+    contents: Vec<Vec<u8>>,
+    /// Files that remain in the attachment folder.
+    files: usize,
+}
+
+/// Store a message with `file.txt`, then mark it read on the server.
+/// `prepare` runs in between; `listed` is what the server says it has.
+async fn change_message_with_attachment(
+    is_draft: bool,
+    target: &Folder,
+    listed: impl Fn() -> Result<Option<Vec<AttachmentMeta>>>,
+    prepare: impl FnOnce(&Attachment),
+) -> ChangedWithAttachment {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let folder = make_folder("inbox");
+    store.insert_account(&make_account()).unwrap();
+    store.insert_folder(&folder).unwrap();
+    let dir = std::env::temp_dir().join(format!("pebble-outlook-unchanged-{}", new_id()));
+    let worker = OutlookSyncWorker::new(
+        "account-1",
+        Arc::new(OutlookProvider::new("token".into(), "account-1".into())),
+        Arc::clone(&store),
+        dir.clone(),
+    );
+    let mut message = make_message("with-file");
+    message.has_attachments = true;
+    message.is_draft = is_draft;
+    message.is_read = false;
+    let failures = worker
+        .persist_folder_messages_with_attachment_fetch(
+            &folder,
+            vec![message.clone()],
+            false,
+            |_| async { Ok(vec![make_attachment_data("file.txt", b"old")]) },
+        )
+        .await;
+    assert_eq!(failures, 0);
+    let before = store.list_attachments_by_message(&message.id).unwrap();
+    prepare(&before[0]);
+
+    let mut changed = message.clone();
+    changed.id = "another-local-id".to_string();
+    changed.is_read = true;
+    let downloads = std::cell::Cell::new(0);
+    let failures = worker
+        .persist_folder_messages_with(
+            target,
+            vec![changed],
+            false,
+            |_| std::future::ready(listed()),
+            |_| {
+                downloads.set(downloads.get() + 1);
+                async { Ok(vec![make_attachment_data("file.txt", b"new")]) }
+            },
+        )
+        .await;
+    let after = store.list_attachments_by_message(&message.id).unwrap();
+    let contents = after
+        .iter()
+        .map(|a| std::fs::read(a.local_path.as_ref().unwrap()).unwrap())
+        .collect();
+    let files = std::fs::read_dir(dir.join(&message.id)).unwrap().count();
+    let _ = std::fs::remove_dir_all(dir);
+    ChangedWithAttachment {
+        failures,
+        downloads: downloads.get(),
+        stored: store.get_message(&message.id).unwrap().unwrap(),
+        before,
+        after,
+        contents,
+        files,
+    }
+}
+
+fn listed(size: usize) -> Vec<AttachmentMeta> {
+    let mut meta = make_attachment_data("file.txt", b"").meta;
+    meta.size = size;
+    vec![meta]
+}
+
+#[tokio::test]
+async fn outlook_change_keeps_attachments_that_are_still_the_same() {
+    let folder = make_folder("inbox");
+    let result =
+        change_message_with_attachment(false, &folder, || Ok(Some(listed(3))), |_| {}).await;
+    assert_eq!((result.failures, result.downloads), (0, 0));
+    assert!(result.stored.is_read);
+    assert_eq!(result.after.len(), 1);
+    assert_eq!(result.after[0].id, result.before[0].id);
+    assert_eq!(result.after[0].local_path, result.before[0].local_path);
+    assert_eq!(result.contents, [b"old"]);
+}
+
+#[tokio::test]
+async fn outlook_change_downloads_attachments_that_may_differ() {
+    let folder = make_folder("inbox");
+    let remove = |attachment: &Attachment| {
+        std::fs::remove_file(attachment.local_path.as_ref().unwrap()).unwrap();
+    };
+    let same = || Ok(Some(listed(3)));
+    let results = [
+        (
+            "another size",
+            change_message_with_attachment(false, &folder, || Ok(Some(listed(4))), |_| {}).await,
+        ),
+        (
+            "one more file",
+            change_message_with_attachment(
+                false,
+                &folder,
+                || Ok(Some([listed(3), listed(3)].concat())),
+                |_| {},
+            )
+            .await,
+        ),
+        (
+            "not comparable",
+            change_message_with_attachment(false, &folder, || Ok(None), |_| {}).await,
+        ),
+        (
+            "listing failed",
+            change_message_with_attachment(
+                false,
+                &folder,
+                || Err(PebbleError::Network("offline".into())),
+                |_| {},
+            )
+            .await,
+        ),
+        (
+            "draft",
+            change_message_with_attachment(true, &folder, same, |_| {}).await,
+        ),
+        (
+            "local file missing",
+            change_message_with_attachment(false, &folder, same, remove).await,
+        ),
+    ];
+    for (case, result) in results {
+        assert_eq!((result.failures, result.downloads), (0, 1), "{case}");
+        assert!(result.stored.is_read, "{case}");
+        assert_eq!(result.contents, [b"new"], "{case}");
+        assert_eq!(result.files, 1, "{case}: the old file is removed");
+    }
+}
+
+/// A failed update must not remove the files it wanted to keep.
+#[tokio::test]
+async fn outlook_failed_change_keeps_unchanged_attachment_files() {
+    let missing = make_folder("missing");
+    let result =
+        change_message_with_attachment(false, &missing, || Ok(Some(listed(3))), |_| {}).await;
+    assert_eq!((result.failures, result.downloads), (1, 0));
+    assert!(!result.stored.is_read);
+    assert_eq!(result.contents, [b"old"]);
+}
+
+/// Attachments are downloaded a few at a time, and each message still gets
+/// its own, in the order of the page. A failed download only costs its own
+/// message.
+#[tokio::test]
+async fn outlook_downloads_attachments_concurrently_and_in_order() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let folder = make_folder("inbox");
+    store.insert_account(&make_account()).unwrap();
+    store.insert_folder(&folder).unwrap();
+    let dir = std::env::temp_dir().join(format!("pebble-outlook-concurrent-{}", new_id()));
+    let (message_tx, mut message_rx) = mpsc::unbounded_channel();
+    let worker = OutlookSyncWorker::new(
+        "account-1",
+        Arc::new(OutlookProvider::new("token".into(), "account-1".into())),
+        Arc::clone(&store),
+        dir.clone(),
+    )
+    .with_message_tx(message_tx);
+    let page: Vec<Message> = (0..8)
+        .map(|i| {
+            let mut message = make_message(&format!("m{i}"));
+            message.has_attachments = i != 3;
+            message
+        })
+        .collect();
+    let running = std::cell::Cell::new(0);
+    let most = std::cell::Cell::new(0);
+    let (running_ref, most_ref) = (&running, &most);
+    let failures = worker
+        .persist_folder_messages_with_attachment_fetch(
+            &folder,
+            page.clone(),
+            true,
+            |remote_id| async move {
+                running_ref.set(running_ref.get() + 1);
+                most_ref.set(most_ref.get().max(running_ref.get()));
+                // Later messages finish first.
+                let i: u64 = remote_id[1..].parse().unwrap();
+                tokio::time::sleep(Duration::from_millis(40 - 5 * i)).await;
+                running_ref.set(running_ref.get() - 1);
+                if i == 5 {
+                    return Err(PebbleError::Network("refused".into()));
+                }
+                Ok(vec![make_attachment_data(&remote_id, remote_id.as_bytes())])
+            },
+        )
+        .await;
+    assert_eq!(failures, 1);
+    assert_eq!(most.get(), 3);
+    let mut announced = Vec::new();
+    while let Ok(event) = message_rx.try_recv() {
+        announced.push(event.message.remote_id);
+    }
+    assert_eq!(announced, ["m0", "m1", "m2", "m3", "m4", "m6", "m7"]);
+    for message in &page {
+        let stored = store.list_attachments_by_message(&message.id).unwrap();
+        let names: Vec<_> = stored.iter().map(|a| a.filename.as_str()).collect();
+        if ["m3", "m5"].contains(&message.remote_id.as_str()) {
+            assert!(names.is_empty());
+        } else {
+            assert_eq!(names, [message.remote_id.as_str()]);
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

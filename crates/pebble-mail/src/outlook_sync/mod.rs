@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use pebble_core::traits::FolderProvider;
-use pebble_core::{now_timestamp, Folder, Message, PebbleError, Result};
+use pebble_core::{now_timestamp, Attachment, Folder, Message, PebbleError, Result};
 use pebble_store::messages::MessageBatchObserver;
 use pebble_store::Store;
 use tokio::sync::{mpsc, watch};
@@ -162,15 +163,13 @@ impl OutlookSyncWorker {
         messages: Vec<Message>,
         notify_new: bool,
     ) -> u32 {
-        let provider = Arc::clone(&self.provider);
-        self.persist_folder_messages_with_attachment_fetch(
+        let provider = &self.provider;
+        self.persist_folder_messages_with(
             folder,
             messages,
             notify_new,
-            move |remote_id| {
-                let provider = Arc::clone(&provider);
-                async move { provider.list_message_attachments(&remote_id).await }
-            },
+            |remote_id| async move { provider.list_message_attachment_metadata(&remote_id).await },
+            |remote_id| async move { provider.list_message_attachments(&remote_id).await },
         )
         .await
     }

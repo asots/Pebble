@@ -1325,12 +1325,51 @@ impl OutlookProvider {
         replace_draft_attachment_set(&mut operations, new_attachments, &old_attachment_ids).await
     }
 
+    /// What files a message has, without downloading them. `None` when Graph
+    /// does not describe them well enough to compare.
+    pub(crate) async fn list_message_attachment_metadata(
+        &self,
+        remote_id: &str,
+    ) -> Result<Option<Vec<crate::parser::AttachmentMeta>>> {
+        let url = format!(
+            "{GRAPH_API_BASE}/messages/{remote_id}/attachments\
+             ?$select=id,name,contentType,size,isInline"
+        );
+        let mut operations = OutlookGraphAttachmentPageOperations { provider: self };
+        let items = collect_graph_attachment_pages(&mut operations, &url).await?;
+        Ok(graph_attachment_items_to_metadata(items))
+    }
+
     pub async fn list_message_attachments(
         &self,
         remote_id: &str,
     ) -> Result<Vec<crate::parser::AttachmentData>> {
         graph_attachment_items_to_data(self.list_graph_attachment_items(remote_id).await?)
     }
+}
+
+/// The metadata [`graph_attachment_items_to_data`] would store. The content id
+/// is left out: selecting it needs a cast to the attachment's own type.
+fn graph_attachment_items_to_metadata(
+    items: Vec<GraphAttachmentItem>,
+) -> Option<Vec<crate::parser::AttachmentMeta>> {
+    let mut out = Vec::new();
+    for item in items {
+        item.odata_type.as_ref()?;
+        if !is_graph_file_attachment(&item) {
+            continue;
+        }
+        out.push(crate::parser::AttachmentMeta {
+            filename: item.name.unwrap_or_else(|| "attachment".to_string()),
+            mime_type: item
+                .content_type
+                .unwrap_or_else(|| "application/octet-stream".to_string()),
+            size: usize::try_from(item.size?).ok()?,
+            content_id: None,
+            is_inline: item.is_inline,
+        });
+    }
+    Some(out)
 }
 
 fn graph_attachment_items_to_data(
@@ -2206,6 +2245,34 @@ mod tests {
 
         let error = graph_attachment_items_to_data(page.value).unwrap_err();
         assert!(error.to_string().contains("contentBytes"));
+    }
+
+    #[test]
+    fn outlook_attachment_metadata_lists_files_or_nothing_comparable() {
+        let file = serde_json::json!({
+            "id": "file-1", "name": "a.txt", "contentType": "text/plain", "size": 7,
+            "isInline": true, "@odata.type": "#microsoft.graph.fileAttachment"
+        });
+        let link = serde_json::json!({
+            "id": "reference-1", "name": "link",
+            "@odata.type": "#microsoft.graph.referenceAttachment"
+        });
+        let metadata = |items: serde_json::Value| {
+            let page = graph_attachment_page(serde_json::json!({ "value": items }));
+            graph_attachment_items_to_metadata(page.value)
+        };
+        let files = metadata(serde_json::json!([file, link])).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].filename, "a.txt");
+        assert_eq!(files[0].mime_type, "text/plain");
+        assert_eq!(files[0].size, 7);
+        assert!(files[0].is_inline);
+
+        for missing in ["@odata.type", "size"] {
+            let mut file = file.clone();
+            file.as_object_mut().unwrap().remove(missing);
+            assert!(metadata(serde_json::json!([file])).is_none(), "{missing}");
+        }
     }
 
     #[test]
