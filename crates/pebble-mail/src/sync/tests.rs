@@ -196,6 +196,115 @@ async fn atomic_new_message_db_failure_keeps_no_half_state_and_cleans_staged_fil
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Remembers the ids of the messages written so far.
+#[derive(Clone, Default)]
+struct WrittenIds(Vec<String>);
+
+impl pebble_store::messages::MessageBatchObserver for WrittenIds {
+    fn before_write(&mut self, _message: &mut Message) {}
+
+    fn after_write(&mut self, message: &Message) {
+        self.0.push(message.id.clone());
+    }
+}
+
+/// Three new messages with one attachment each, for the store of
+/// `test_store_with_message`.
+fn new_messages(store: &Store) -> Vec<NewMessage<u32>> {
+    let template = store.get_message("message-1").unwrap().unwrap();
+    (1..=3)
+        .map(|n| NewMessage {
+            message: Message {
+                id: format!("new-{n}"),
+                remote_id: format!("{}", 100 + n),
+                ..template.clone()
+            },
+            folder_ids: vec!["folder-1".to_string()],
+            attachments: vec![test_attachment("report.bin", b"attachment")],
+            context: n,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_failing_message_in_a_batch_loses_only_its_own_attachment_files() {
+    let store = test_store_with_message("message-1");
+    let root = std::env::temp_dir().join(format!("pebble-attachment-test-{}", new_id()));
+    let mut batch = new_messages(&store);
+    batch[1].folder_ids = vec!["missing-folder".to_string()];
+    let mut written = WrittenIds::default();
+
+    let outcomes = store_new_messages(&store, &root, batch, &mut written).await;
+
+    let stored: Vec<(u32, bool)> = outcomes
+        .iter()
+        .map(|outcome| (outcome.context, outcome.result.is_ok()))
+        .collect();
+    assert_eq!(stored, vec![(1, true), (2, false), (3, true)]);
+    assert_eq!(written.0, vec!["new-1", "new-3"]);
+    for (n, kept) in [(1, true), (2, false), (3, true)] {
+        let id = format!("new-{n}");
+        assert_eq!(store.get_message(&id).unwrap().is_some(), kept, "{id}");
+        assert_eq!(root.join(&id).join("report.bin").exists(), kept, "{id}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_failed_commit_removes_the_attachment_files_of_the_whole_batch() {
+    let store = test_store_with_message("message-1");
+    store
+        .with_write_async(|conn| {
+            // A deferred foreign key is only checked by COMMIT.
+            Ok(conn.execute_batch(
+                "CREATE TABLE commit_guard (
+                     id TEXT REFERENCES accounts(id) DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER fail_commit AFTER INSERT ON messages WHEN NEW.id = 'new-2'
+                 BEGIN INSERT INTO commit_guard VALUES ('no-such-account'); END;",
+            )?)
+        })
+        .await
+        .unwrap();
+    let root = std::env::temp_dir().join(format!("pebble-attachment-test-{}", new_id()));
+    let batch = new_messages(&store);
+    let mut written = WrittenIds::default();
+
+    let outcomes = store_new_messages(&store, &root, batch, &mut written).await;
+
+    assert_eq!(outcomes.len(), 3);
+    assert!(outcomes.iter().all(|outcome| outcome.result.is_err()));
+    assert!(written.0.is_empty(), "nothing was written after all");
+    for n in 1..=3 {
+        let id = format!("new-{n}");
+        assert!(store.get_message(&id).unwrap().is_none(), "{id}");
+        assert!(!root.join(&id).join("report.bin").exists(), "{id}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn message_batches_are_bounded_by_count_and_bytes() {
+    let store = test_store_with_message("message-1");
+    let message = |bytes: usize| {
+        let mut new = new_messages(&store).remove(0);
+        new.attachments = vec![test_attachment("report.bin", &vec![0; bytes])];
+        new
+    };
+
+    let mut batcher = MessageBatcher::new();
+    for _ in 0..STORE_BATCH_MAX_MESSAGES {
+        assert!(batcher.push(message(1)).is_empty());
+    }
+    assert_eq!(batcher.push(message(1)).len(), STORE_BATCH_MAX_MESSAGES);
+    assert_eq!(batcher.take().len(), 1);
+
+    // An oversized message is stored on its own, not refused.
+    assert!(batcher.push(message(10)).is_empty());
+    assert_eq!(batcher.push(message(STORE_BATCH_MAX_BYTES + 1)).len(), 1);
+    assert_eq!(batcher.push(message(10)).len(), 1);
+    assert_eq!(batcher.take().len(), 1);
+}
+
 #[test]
 fn test_sanitize_filename_rejects_windows_reserved_names() {
     assert_eq!(sanitize_filename("CON.txt"), "unnamed_attachment");

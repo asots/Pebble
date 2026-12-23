@@ -1282,3 +1282,86 @@ async fn outlook_delta_does_not_delete_an_attachment_file_still_referenced_elsew
     assert!(shared_path.exists());
     let _ = std::fs::remove_dir_all(attachments_dir);
 }
+
+/// New messages are written in batches: one that fails is counted without
+/// affecting the rest, a reply finds a parent from the same page, and events
+/// keep the server's order also around an attachment download and an update.
+#[tokio::test]
+async fn outlook_page_stores_and_announces_new_messages_in_order() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let folder = make_folder("inbox");
+    store.insert_account(&make_account()).unwrap();
+    store.insert_folder(&folder).unwrap();
+    let known = make_message("known");
+    store
+        .insert_message(&known, std::slice::from_ref(&folder.id))
+        .unwrap();
+    let attachments_dir = std::env::temp_dir().join(format!("pebble-outlook-batch-{}", new_id()));
+    let (message_tx, mut message_rx) = mpsc::unbounded_channel();
+    let worker = OutlookSyncWorker::new(
+        "account-1",
+        Arc::new(OutlookProvider::new("token".into(), "account-1".into())),
+        Arc::clone(&store),
+        attachments_dir.clone(),
+    )
+    .with_message_tx(message_tx);
+
+    let mut parent = make_message("parent");
+    parent.message_id_header = Some("<parent@example.com>".to_string());
+    parent.thread_id = Some("conversation".to_string());
+    // Graph can list a message twice in one page; the copy is refused.
+    let mut repeated = make_message("parent");
+    repeated.id = "local-repeated".to_string();
+    let mut reply = make_message("reply");
+    reply.in_reply_to = Some("<parent@example.com>".to_string());
+    let mut with_file = make_message("with-file");
+    with_file.has_attachments = true;
+    let page = vec![
+        parent,
+        repeated,
+        reply.clone(),
+        with_file.clone(),
+        known,
+        make_message("last"),
+    ];
+
+    let failures = worker
+        .persist_folder_messages_with_attachment_fetch(&folder, page, true, |_| async {
+            Ok(vec![make_attachment_data("file.txt", b"contents")])
+        })
+        .await;
+
+    assert_eq!(failures, 1);
+    let mut events = Vec::new();
+    while let Ok(event) = message_rx.try_recv() {
+        events.push((event.message.remote_id, event.notify));
+    }
+    let expected = [
+        ("parent", true),
+        ("reply", true),
+        ("with-file", true),
+        ("known", false),
+        ("last", true),
+    ];
+    assert_eq!(
+        events,
+        expected.map(|(remote_id, notify)| (remote_id.to_string(), notify))
+    );
+    assert_eq!(
+        store
+            .get_message(&reply.id)
+            .unwrap()
+            .unwrap()
+            .thread_id
+            .as_deref(),
+        Some("outlook:conversation")
+    );
+    assert_eq!(
+        store
+            .list_attachments_by_message(&with_file.id)
+            .unwrap()
+            .len(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(attachments_dir);
+}

@@ -1357,6 +1357,136 @@ async fn mail_read_elsewhere_during_its_download_is_corrected_by_reconcile() {
     }
 }
 
+fn threaded_message(uid: u32, headers: &str) -> FakeMessage {
+    let mut raw = headers.as_bytes().to_vec();
+    raw.extend(raw_message(uid, &format!("Message {uid}")));
+    FakeMessage {
+        uid,
+        seen: false,
+        raw,
+    }
+}
+
+async fn execute_batch(store: &Arc<Store>, sql: &'static str) {
+    store
+        .with_write_async(move |conn| Ok(conn.execute_batch(sql)?))
+        .await
+        .unwrap();
+}
+
+/// One message of a batch cannot be stored: only that one fails, and its
+/// reply must not land in a thread that only the lost message pointed to.
+/// The retry stores it and joins the conversation.
+#[tokio::test]
+async fn a_message_that_cannot_be_stored_fails_alone_and_is_retried() {
+    // 3 replies to 2, which replies to 1. 4 is unrelated.
+    let mailbox: Shared = Arc::new(StdMutex::new(FakeMailbox {
+        uid_validity: 7,
+        messages: vec![
+            threaded_message(1, ""),
+            threaded_message(2, "In-Reply-To: <m1@fake.test>\r\n"),
+            threaded_message(3, "In-Reply-To: <m2@fake.test>\r\n"),
+            threaded_message(4, ""),
+        ],
+        ..Default::default()
+    }));
+    let port = start_fake_imap(Arc::clone(&mailbox)).await;
+    let store = harness_store();
+    execute_batch(
+        &store,
+        "CREATE TRIGGER fail_uid_2 BEFORE INSERT ON message_folders
+         WHEN (SELECT remote_id FROM messages WHERE id = NEW.message_id) = '2'
+         BEGIN SELECT RAISE(ABORT, 'injected store failure'); END;",
+    )
+    .await;
+    let dir = tempfile_dir();
+    let (message_tx, mut message_rx) = mpsc::unbounded_channel();
+    let worker = harness_worker(port, Arc::clone(&store), &dir).with_message_tx(message_tx);
+    worker.provider.connect().await.unwrap();
+    worker.initial_sync().await.unwrap();
+
+    let inbox = inbox_folder(&store);
+    let thread_of = |subject: &str| {
+        let id = inbox_message(&store, subject).id;
+        store.get_message(&id).unwrap().unwrap().thread_id.unwrap()
+    };
+    assert_eq!(
+        inbox_subjects(&store),
+        vec!["Message 1", "Message 3", "Message 4"]
+    );
+    assert_eq!(thread_of("Message 1"), "<m1@fake.test>");
+    assert_eq!(thread_of("Message 3"), "<m2@fake.test>");
+    let failure = store
+        .get_sync_failure("acct", &inbox.id, "2")
+        .unwrap()
+        .expect("the failure is recorded");
+    assert!(failure.reason.contains("injected store failure"));
+    let cursor = worker
+        .stored_imap_folder_cursor_async(&inbox)
+        .await
+        .unwrap();
+    assert_eq!(cursor.retry_uids, vec![2]);
+    let mut announced = Vec::new();
+    while let Ok(event) = message_rx.try_recv() {
+        announced.push(event.message.remote_id);
+    }
+    assert_eq!(announced, vec!["1", "3", "4"]);
+
+    execute_batch(&store, "DROP TRIGGER fail_uid_2").await;
+    worker.poll_new_messages().await.unwrap();
+
+    assert_eq!(inbox_subjects(&store).len(), 4);
+    assert_eq!(thread_of("Message 2"), "<m1@fake.test>");
+    assert_eq!(thread_of("Message 3"), "<m1@fake.test>");
+    assert!(!store
+        .has_sync_failures_for_folder("acct", &inbox.id)
+        .unwrap());
+    let _ = worker.provider.disconnect().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The commit itself fails: nothing is announced, and every message of the
+/// batch is queued for retry instead of being skipped by the cursor.
+#[tokio::test]
+async fn a_failed_commit_queues_the_whole_batch_for_retry() {
+    let mailbox: Shared = Arc::new(StdMutex::new(FakeMailbox {
+        uid_validity: 7,
+        messages: messages(1..=3),
+        ..Default::default()
+    }));
+    let port = start_fake_imap(Arc::clone(&mailbox)).await;
+    let store = harness_store();
+    // A deferred foreign key is only checked by COMMIT.
+    execute_batch(
+        &store,
+        "CREATE TABLE commit_guard (
+             id TEXT REFERENCES accounts(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER fail_commit AFTER INSERT ON messages WHEN NEW.remote_id = '2'
+         BEGIN INSERT INTO commit_guard VALUES ('no-such-account'); END;",
+    )
+    .await;
+    let dir = tempfile_dir();
+    let (message_tx, mut message_rx) = mpsc::unbounded_channel();
+    let worker = harness_worker(port, Arc::clone(&store), &dir).with_message_tx(message_tx);
+    worker.provider.connect().await.unwrap();
+    worker.initial_sync().await.unwrap();
+
+    let inbox = inbox_folder(&store);
+    assert!(inbox_subjects(&store).is_empty());
+    assert!(message_rx.try_recv().is_err());
+    let cursor = worker
+        .stored_imap_folder_cursor_async(&inbox)
+        .await
+        .unwrap();
+    assert_eq!(cursor.retry_uids, vec![1, 2, 3]);
+
+    execute_batch(&store, "DROP TRIGGER fail_commit").await;
+    worker.poll_new_messages().await.unwrap();
+    assert_eq!(inbox_subjects(&store).len(), 3);
+    let _ = worker.provider.disconnect().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The connection drops in the FETCH that sizes new messages. async-imap
 /// reports that as an empty result; it must not pass for "nothing to
 /// download", or the cursor would move past mail that was never stored.

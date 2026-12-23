@@ -1,9 +1,51 @@
 use super::*;
+use pebble_store::messages::MessageBatchObserver;
 use std::collections::HashMap;
 
 /// Server-side `(is_read, is_starred)` by UID. A UID that is missing counts
 /// as unread and unstarred until the next flag reconcile.
 type InitialFlags = HashMap<u32, (bool, bool)>;
+
+/// Threads the messages of one fetch as they are written. Only messages that
+/// were stored can become a thread parent of later ones.
+#[derive(Clone)]
+struct ImapThreads {
+    /// `message_id_header -> thread_id`
+    mappings: HashMap<String, String>,
+    /// Threads to re-parent once everything is stored.
+    merges: Vec<ThreadMerge>,
+}
+
+impl MessageBatchObserver for ImapThreads {
+    fn before_write(&mut self, message: &mut Message) {
+        message.thread_id = Some(compute_thread_id(message, &self.mappings));
+    }
+
+    fn after_write(&mut self, message: &Message) {
+        // Later messages can now find this one as a thread parent, and any
+        // thread that was filed under it or its ancestors before they
+        // arrived is re-parented.
+        let Some(thread_id) = &message.thread_id else {
+            return;
+        };
+        if let Some(message_id) = &message.message_id_header {
+            self.mappings.insert(message_id.clone(), thread_id.clone());
+        }
+        let aliases = thread_merge_aliases(message, thread_id);
+        apply_thread_merge_to_mappings(&mut self.mappings, thread_id, &aliases);
+        self.merges.push(ThreadMerge {
+            thread_id: thread_id.clone(),
+            aliases,
+        });
+    }
+}
+
+/// What is needed to report a message once its batch is written.
+struct ImapMessageContext {
+    uid: u32,
+    repairing_incomplete: bool,
+    signals: pebble_core::MailSignals,
+}
 
 impl SyncWorker {
     /// Download and store the messages among `uids` that are not stored yet.
@@ -572,18 +614,22 @@ impl SyncWorker {
         let ref_ids = collect_ref_ids_from_parsed(&parsed_messages);
 
         // Load thread mappings only for the IDs referenced by this batch.
-        // This is mutable so we can extend it as we store new messages within the batch,
-        // ensuring intra-batch replies find their parent's thread.
+        // `ImapThreads` extends them as messages are stored, so replies find
+        // a parent that arrived with them.
         let account_id = self.base.account_id.clone();
-        let mut thread_mappings = blocking_store(&self.base.store, move |store| {
+        let mappings = blocking_store(&self.base.store, move |store| {
             Ok(store
                 .get_thread_mappings_for_refs(&account_id, &ref_ids)
                 .unwrap_or_default())
         })
         .await?;
 
+        let mut threads = ImapThreads {
+            mappings,
+            merges: Vec::new(),
+        };
         let mut outcome = ImapStoreOutcome::default();
-        let mut thread_merges = Vec::new();
+        let mut batcher = MessageBatcher::new();
 
         for (uid, parse_result) in parsed_messages {
             let remote_id = uid.to_string();
@@ -608,7 +654,7 @@ impl SyncWorker {
 
             let now = now_timestamp();
 
-            // Build a temporary message to compute thread_id
+            // The thread id is computed while the batch is written.
             let mut msg = Message {
                 id: incomplete_attachments
                     .get(&remote_id)
@@ -641,10 +687,18 @@ impl SyncWorker {
                 updated_at: now,
             };
 
-            let thread_id = compute_thread_id(&msg, &thread_mappings);
-            msg.thread_id = Some(thread_id);
             let mut folder_ids = vec![folder.id.clone()];
             if repairing_incomplete {
+                // The user can change a stored message at any time, so its
+                // state is read right before it is written again.
+                self.store_batch(
+                    folder,
+                    batcher.take(),
+                    &mut threads,
+                    notify_new,
+                    &mut outcome,
+                )
+                .await;
                 if let Err(error) = preserve_local_state_for_attachment_repair(
                     &self.base.store,
                     &mut msg,
@@ -664,63 +718,32 @@ impl SyncWorker {
                 }
             }
 
-            match store_new_message_with_attachments_atomically(
-                Arc::clone(&self.base.store),
-                self.base.attachments_dir.clone(),
-                msg.clone(),
-                folder_ids.clone(),
-                parsed.attachments,
-            )
-            .await
-            {
-                Ok(()) => {
-                    outcome.stored += 1;
-                    let _ = self.base.store.clear_sync_failure(
-                        &self.base.account_id,
-                        &folder.id,
-                        &remote_id,
-                    );
-                    // Update in-memory thread mappings so later messages in this batch
-                    // can find this message as a thread parent, and re-parent any
-                    // thread that was filed under this message or its ancestors
-                    // before they arrived.
-                    if let Some(tid) = &msg.thread_id {
-                        if let Some(mid) = &msg.message_id_header {
-                            thread_mappings.insert(mid.clone(), tid.clone());
-                        }
-                        let aliases = thread_merge_aliases(&msg, tid);
-                        apply_thread_merge_to_mappings(&mut thread_mappings, tid, &aliases);
-                        thread_merges.push(ThreadMerge {
-                            thread_id: tid.clone(),
-                            aliases,
-                        });
-                    }
-
-                    // Notify listeners (e.g. search indexer) about the new message
-                    self.base.emit_message(StoredMessage {
-                        message: msg.clone(),
-                        folder_ids,
-                        notify: notify_new && !repairing_incomplete,
-                        reconciliation: repairing_incomplete,
-                        signals: parsed.signals,
-                    });
-                }
-                Err(e) => {
-                    let reason = e.to_string();
-                    let _ = self.base.store.upsert_sync_failure(
-                        &self.base.account_id,
-                        &folder.id,
-                        &remote_id,
-                        "imap",
-                        &reason,
-                    );
-                    error!("Failed to store message UID {}: {}", uid, e);
-                    outcome.failed_uids.push(uid);
-                }
+            let mut ready = batcher.push(NewMessage {
+                message: msg,
+                folder_ids,
+                attachments: parsed.attachments,
+                context: ImapMessageContext {
+                    uid,
+                    repairing_incomplete,
+                    signals: parsed.signals,
+                },
+            });
+            if repairing_incomplete {
+                ready.extend(batcher.take());
             }
+            self.store_batch(folder, ready, &mut threads, notify_new, &mut outcome)
+                .await;
         }
+        self.store_batch(
+            folder,
+            batcher.take(),
+            &mut threads,
+            notify_new,
+            &mut outcome,
+        )
+        .await;
 
-        match merge_thread_aliases(&self.base.store, &self.base.account_id, thread_merges).await {
+        match merge_thread_aliases(&self.base.store, &self.base.account_id, threads.merges).await {
             Ok(moved) if moved.is_empty() => {}
             Ok(moved) => {
                 debug!(
@@ -734,5 +757,81 @@ impl SyncWorker {
         }
 
         Ok(outcome)
+    }
+
+    /// Write one batch, then record failures and announce what was committed.
+    async fn store_batch(
+        &self,
+        folder: &pebble_core::Folder,
+        batch: Vec<NewMessage<ImapMessageContext>>,
+        threads: &mut ImapThreads,
+        notify_new: bool,
+        outcome: &mut ImapStoreOutcome,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        let results =
+            store_new_messages(&self.base.store, &self.base.attachments_dir, batch, threads).await;
+
+        let account_id = self.base.account_id.clone();
+        let folder_id = folder.id.clone();
+        let errors: Vec<(String, Option<String>)> = results
+            .iter()
+            .map(|stored| {
+                (
+                    stored.context.uid.to_string(),
+                    stored.result.as_ref().err().cloned(),
+                )
+            })
+            .collect();
+        let _ = blocking_store(&self.base.store, move |store| {
+            // Usually there is nothing to clear: ask once, not per message.
+            let has_failures = store
+                .has_sync_failures_for_folder(&account_id, &folder_id)
+                .unwrap_or(true);
+            for (remote_id, error) in errors {
+                let _ = match error {
+                    Some(reason) => store.upsert_sync_failure(
+                        &account_id,
+                        &folder_id,
+                        &remote_id,
+                        "imap",
+                        &reason,
+                    ),
+                    None if has_failures => {
+                        store.clear_sync_failure(&account_id, &folder_id, &remote_id)
+                    }
+                    None => Ok(()),
+                };
+            }
+            Ok(())
+        })
+        .await;
+
+        for stored in results {
+            let ImapMessageContext {
+                uid,
+                repairing_incomplete,
+                signals,
+            } = stored.context;
+            match stored.result {
+                Ok((message, folder_ids)) => {
+                    outcome.stored += 1;
+                    // Notify listeners (e.g. search indexer) about the new message
+                    self.base.emit_message(StoredMessage {
+                        message,
+                        folder_ids,
+                        notify: notify_new && !repairing_incomplete,
+                        reconciliation: repairing_incomplete,
+                        signals,
+                    });
+                }
+                Err(reason) => {
+                    error!("Failed to store message UID {}: {}", uid, reason);
+                    outcome.failed_uids.push(uid);
+                }
+            }
+        }
     }
 }

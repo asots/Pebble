@@ -77,11 +77,13 @@ mod folder_sync;
 mod imap_cursor;
 mod poll;
 mod run;
+mod store_batch;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use attachments::*;
 use imap_cursor::*;
+pub(crate) use store_batch::*;
 
 /// Run a blocking store operation on Tokio's blocking pool so sync workers
 /// never stall the async runtime on SQLite I/O.

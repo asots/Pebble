@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use pebble_core::traits::FolderProvider;
 use pebble_core::{now_timestamp, Folder, Message, PebbleError, Result};
+use pebble_store::messages::MessageBatchObserver;
 use pebble_store::Store;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -19,9 +21,8 @@ use crate::provider::outlook::{
 use crate::realtime_policy::{RealtimePollPolicy, RealtimeRuntimeState, SyncTrigger};
 use crate::sync::{
     blocking_store, cleanup_staged_attachment_files, message_ids_with_pending_local_changes,
-    recv_sync_trigger, stage_message_attachments_async,
-    store_new_message_with_attachments_atomically, StoredMessage, SyncConfig, SyncError,
-    SyncWorkerBase, ThreadRefresh,
+    recv_sync_trigger, stage_message_attachments_async, store_new_messages, MessageBatcher,
+    NewMessage, StoredMessage, SyncConfig, SyncError, SyncWorkerBase, ThreadRefresh,
 };
 use crate::thread::{compute_thread_id, provider_thread_id, OUTLOOK_THREAD_NAMESPACE};
 
