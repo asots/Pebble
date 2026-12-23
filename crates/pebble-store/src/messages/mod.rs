@@ -19,6 +19,8 @@ mod sql_batching_tests;
 mod thread_listing_tests;
 #[cfg(test)]
 mod tombstone_tests;
+#[cfg(test)]
+mod unread_thread_tests;
 
 pub type FolderRemoteMessageState = (String, String, bool, bool, i64);
 
@@ -111,7 +113,7 @@ const MSG_SUMMARY_SELECT: &str =
      m.has_attachments, m.is_read, m.is_starred, m.is_draft, \
      m.date, m.remote_version, m.is_deleted, m.deleted_at, m.created_at, m.updated_at";
 
-/// Keyset cursor for folder message pages: the `(date, id)` of the last
+/// Keyset cursor for message list pages: the `(date, id)` of the last
 /// message already shown. The next page contains strictly older messages.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MessageCursor {
@@ -369,6 +371,21 @@ const FOLDER_UNREAD_PAGE_AFTER_SQL: &str = "SELECT message_id, date FROM message
      ORDER BY date DESC, message_id DESC
      LIMIT ?2 OFFSET ?3";
 
+/// SQL for a starred page, read in order from `idx_messages_starred_date`.
+fn starred_page_sql(after_cursor: bool) -> String {
+    let after = if after_cursor {
+        "AND (m.date, m.id) < (?4, ?5)"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT {MSG_SUMMARY_SELECT} FROM messages m
+         WHERE m.account_id = ?1 AND m.is_starred = 1 AND m.is_deleted = 0 {after}
+         ORDER BY m.date DESC, m.id DESC
+         LIMIT ?2 OFFSET ?3"
+    )
+}
+
 fn folder_page(
     conn: &rusqlite::Connection,
     folder_id: &str,
@@ -476,7 +493,7 @@ fn folder_thread_keys(
     folder_id: &str,
     want: usize,
     unread_only: bool,
-) -> Result<Vec<((String, String), i64)>> {
+) -> Result<RankedThreadKeys> {
     if unread_only {
         return folder_unread_thread_keys(conn, folder_id, want);
     }
@@ -501,16 +518,104 @@ fn folder_thread_keys(
     Ok(keys)
 }
 
+/// `(account_id, thread key)` pairs with their newest date, in list order.
+type RankedThreadKeys = Vec<((String, String), i64)>;
+
+/// Unread messages in a folder from which [`walk_unread_thread_keys`] is
+/// tried before [`rank_unread_thread_keys`].
+const UNREAD_WALK_MIN: usize = 500;
+/// Threads the walk may look at beyond the wanted ones before it gives up.
+const UNREAD_WALK_BUDGET: usize = 2_000;
+
+/// At least `?2` unread messages? Stops counting there.
+const FOLDER_UNREAD_AT_LEAST_SQL: &str = "SELECT COUNT(*) FROM (
+         SELECT 1 FROM message_folders
+         WHERE folder_id = ?1 AND is_deleted = 0 AND is_read = 0
+         LIMIT ?2)";
+const FOLDER_THREAD_WALK_SQL: &str = "SELECT thread_key, date FROM message_folders
+     WHERE folder_id = ?1 AND is_deleted = 0
+     ORDER BY date DESC, message_id DESC";
+/// Account of each unread message a thread has in the folder. The index is
+/// named because the planner otherwise prefers `idx_mf_folder_unread_date`
+/// (covering, but it reads every unread row of the folder per thread).
+const THREAD_UNREAD_ACCOUNTS_SQL: &str = "SELECT m.account_id
+     FROM message_folders mf INDEXED BY idx_mf_folder_unread_thread
+     JOIN messages m ON m.id = mf.message_id
+     WHERE mf.folder_id = ?1 AND mf.thread_key = ?2
+       AND mf.is_deleted = 0 AND mf.is_read = 0";
+
 /// Threads with an unread message in this folder, ranked like the unfiltered
 /// list: by the thread's newest message in the folder (the date its row
-/// shows), not by its newest unread one. Reads only the unread rows
-/// (`idx_mf_folder_unread_date`) plus one indexed MAX per thread
-/// (`idx_mf_folder_thread`), so cost follows the unread count.
+/// shows), not by its newest unread one. Both strategies return the same
+/// threads in the same order; only their cost differs.
 fn folder_unread_thread_keys(
     conn: &rusqlite::Connection,
     folder_id: &str,
     want: usize,
-) -> Result<Vec<((String, String), i64)>> {
+) -> Result<RankedThreadKeys> {
+    let unread: i64 = conn
+        .prepare_cached(FOLDER_UNREAD_AT_LEAST_SQL)?
+        .query_row(params![folder_id, UNREAD_WALK_MIN as i64], |row| row.get(0))?;
+    if unread >= UNREAD_WALK_MIN as i64 {
+        let budget = want.saturating_add(UNREAD_WALK_BUDGET);
+        if let Some(keys) = walk_unread_thread_keys(conn, folder_id, want, budget)? {
+            return Ok(keys);
+        }
+    }
+    rank_unread_thread_keys(conn, folder_id, want)
+}
+
+/// Walk the folder newest-first (`idx_mf_folder_date`), keeping threads with
+/// an unread message (`idx_mf_folder_unread_thread`) until `want` are found.
+/// A thread is first met at its newest message, so the walk is already in
+/// date order. `None` when more than `budget` threads were looked at: the
+/// unread mail is then old, and ranking the unread rows is cheaper.
+fn walk_unread_thread_keys(
+    conn: &rusqlite::Connection,
+    folder_id: &str,
+    want: usize,
+    budget: usize,
+) -> Result<Option<RankedThreadKeys>> {
+    let mut walk = conn.prepare_cached(FOLDER_THREAD_WALK_SQL)?;
+    let mut unread_accounts = conn.prepare_cached(THREAD_UNREAD_ACCOUNTS_SQL)?;
+    let mut rows = walk.query(params![folder_id])?;
+    let mut seen = HashSet::new();
+    let mut ranked = RankedThreadKeys::new();
+    while let Some(row) = rows.next()? {
+        let date: i64 = row.get(1)?;
+        // Threads sharing the last date compete on their key, so finish that
+        // date before cutting the page.
+        if ranked.len() >= want && ranked.last().is_some_and(|(_, last)| date < *last) {
+            break;
+        }
+        let thread_key: String = row.get(0)?;
+        if seen.contains(&thread_key) {
+            continue;
+        }
+        if seen.len() >= budget {
+            return Ok(None);
+        }
+        let accounts = unread_accounts
+            .query_map(params![folder_id, thread_key], |row| row.get(0))?
+            .collect::<rusqlite::Result<HashSet<String>>>()?;
+        for account_id in accounts {
+            ranked.push(((account_id, thread_key.clone()), date));
+        }
+        seen.insert(thread_key);
+    }
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    ranked.truncate(want);
+    Ok(Some(ranked))
+}
+
+/// Rank every unread thread: reads only the unread rows
+/// (`idx_mf_folder_unread_date`) plus one indexed MAX per thread
+/// (`idx_mf_folder_thread`), so cost follows the unread count.
+fn rank_unread_thread_keys(
+    conn: &rusqlite::Connection,
+    folder_id: &str,
+    want: usize,
+) -> Result<RankedThreadKeys> {
     let mut unread = conn.prepare_cached(
         "SELECT DISTINCT m.account_id, mf.thread_key
          FROM message_folders mf

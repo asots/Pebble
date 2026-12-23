@@ -14,8 +14,9 @@ mod v25;
 mod v26;
 mod v27;
 mod v28;
+mod v29;
 
-pub(crate) const CURRENT_VERSION: u32 = 28;
+pub(crate) const CURRENT_VERSION: u32 = 29;
 /// How many pre-migration backups to keep next to the database file.
 const MIGRATION_BACKUPS_TO_KEEP: usize = 2;
 // Keep in sync with src/lib/accountColors.ts and src-tauri/src/account_colors.rs
@@ -508,6 +509,12 @@ fn run_migrations_reporting(
     if version < 28 && target >= 28 {
         v28::apply_v28(conn)?;
         step(28);
+    }
+
+    // V29: indexes for the unread-only thread list and the starred list.
+    if version < 29 && target >= 29 {
+        v29::apply_v29(conn)?;
+        step(29);
     }
 
     Ok(())

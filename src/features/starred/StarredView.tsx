@@ -28,7 +28,7 @@ export default function StarredView() {
   const scopedRemovedIds = accountStateMatches ? removedIds : EMPTY_REMOVED_IDS;
   const scopedSelectedId = accountStateMatches ? selectedId : null;
   const { data: messages, loading, error, hasNextPage, isFetchingNextPage, fetchNextPage, refetch } =
-    useStarredMessagesQuery(activeAccountId, scopedRemovedIds.size);
+    useStarredMessagesQuery(activeAccountId);
 
   useEffect(() => {
     if (stateAccountId === activeAccountId) return;

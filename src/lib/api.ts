@@ -320,12 +320,19 @@ export async function listMessages(
   });
 }
 
+/** Newest-first starred page; `before` and `offset` work as in `listMessages`. */
 export async function listStarredMessages(
   accountId: string,
   limit: number,
   offset: number,
+  before?: MessageCursor | null,
 ): Promise<MessageSummary[]> {
-  return invoke<MessageSummary[]>("list_starred_messages", { accountId, limit, offset });
+  return invoke<MessageSummary[]>("list_starred_messages", {
+    accountId,
+    limit,
+    offset,
+    before: before ?? null,
+  });
 }
 
 export async function getMessage(messageId: string): Promise<Message | null> {

@@ -1663,3 +1663,29 @@ fn v24_backfills_who_each_account_has_written_to() {
         .unwrap();
     assert_eq!(fresh_prefs, r#"{"mode":"smart"}"#);
 }
+
+#[test]
+fn v29_adds_list_indexes_and_replaces_the_unordered_starred_index() {
+    let indexes = |conn: &Connection| -> Vec<String> {
+        conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (
+                 'idx_messages_account_starred', 'idx_messages_starred_date',
+                 'idx_mf_folder_unread_thread') ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
+    let conn = Connection::open_in_memory().unwrap();
+    run_migrations_up_to(&conn, 28).unwrap();
+    assert_eq!(get_schema_version(&conn), 28);
+    assert_eq!(indexes(&conn), ["idx_messages_account_starred"]);
+    run_migrations(&conn).unwrap();
+    assert_eq!(get_schema_version(&conn), CURRENT_VERSION);
+    assert_eq!(
+        indexes(&conn),
+        ["idx_messages_starred_date", "idx_mf_folder_unread_thread"]
+    );
+}

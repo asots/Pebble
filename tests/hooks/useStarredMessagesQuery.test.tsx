@@ -17,7 +17,7 @@ import {
 
 const mockInvoke = vi.mocked(invoke);
 
-function makeMessage(id: string): MessageSummary {
+function makeMessage(id: string, date = 1_700_000_000): MessageSummary {
   return {
     id,
     account_id: "account-1",
@@ -34,7 +34,7 @@ function makeMessage(id: string): MessageSummary {
     is_read: true,
     is_starred: true,
     is_draft: false,
-    date: 1_700_000_000,
+    date,
     remote_version: null,
     is_deleted: false,
     deleted_at: null,
@@ -66,11 +66,11 @@ describe("useStarredMessagesQuery", () => {
     expect(starredMessagesQueryKey("account-1")).toEqual(["starred-messages", "account-1"]);
   });
 
-  it("fetches starred messages with page-size offsets", async () => {
+  it("pages with the last loaded message as the cursor", async () => {
     const firstPage = Array.from({ length: STARRED_MESSAGES_PAGE_SIZE }, (_, index) =>
-      makeMessage(`m-${index + 1}`),
+      makeMessage(`m-${index + 1}`, 1_700_000_000 - index),
     );
-    const secondPage = [makeMessage("m-51")];
+    const secondPage = [makeMessage("m-51", 1_600_000_000)];
     mockInvoke.mockResolvedValueOnce(firstPage).mockResolvedValueOnce(secondPage);
 
     const { result } = renderHook(() => useStarredMessagesQuery("account-1"), {
@@ -82,6 +82,7 @@ describe("useStarredMessagesQuery", () => {
       accountId: "account-1",
       limit: STARRED_MESSAGES_PAGE_SIZE,
       offset: 0,
+      before: null,
     });
     expect(result.current.hasNextPage).toBe(true);
 
@@ -93,32 +94,54 @@ describe("useStarredMessagesQuery", () => {
     expect(mockInvoke).toHaveBeenLastCalledWith("list_starred_messages", {
       accountId: "account-1",
       limit: STARRED_MESSAGES_PAGE_SIZE,
-      offset: STARRED_MESSAGES_PAGE_SIZE,
+      offset: 0,
+      before: { date: 1_700_000_000 - (STARRED_MESSAGES_PAGE_SIZE - 1), id: "m-50" },
     });
     expect(result.current.hasNextPage).toBe(false);
   });
 
-  it("subtracts locally removed starred rows from the next offset", async () => {
-    const firstPage = Array.from({ length: STARRED_MESSAGES_PAGE_SIZE }, (_, index) =>
-      makeMessage(`m-${index + 1}`),
+  it.each([
+    ["without a refetch in between", false],
+    ["after the list refetched", true],
+  ])("neither skips nor repeats rows when loaded rows are unstarred %s", async (_name, refetch) => {
+    let starred = Array.from({ length: 120 }, (_, index) =>
+      // Dates tie in groups of three; ids break the tie, newest first.
+      makeMessage(`m-${String(999 - index)}`, 1_700_000_000 - Math.floor(index / 3)),
     );
-    const secondPage = [makeMessage("m-50"), makeMessage("m-51")];
-    mockInvoke.mockResolvedValueOnce(firstPage).mockResolvedValueOnce(secondPage);
-
-    const { result } = renderHook(() => useStarredMessagesQuery("account-1", 1), {
+    mockInvoke.mockImplementation(async (_command, args) => {
+      const { limit, offset, before } = args as {
+        limit: number;
+        offset: number;
+        before: { date: number; id: string } | null;
+      };
+      return starred
+        .filter(
+          (m) =>
+            !before || m.date < before.date || (m.date === before.date && m.id < before.id),
+        )
+        .slice(offset, offset + limit);
+    });
+    const { result } = renderHook(() => useStarredMessagesQuery("account-1"), {
       wrapper: createWrapper(),
     });
-
     await waitFor(() => expect(result.current.data).toHaveLength(STARRED_MESSAGES_PAGE_SIZE));
 
-    await act(async () => {
-      await result.current.fetchNextPage();
-    });
+    // The first row and the row the cursor points at.
+    const removed = new Set([starred[0].id, starred[STARRED_MESSAGES_PAGE_SIZE - 1].id]);
+    starred = starred.filter((m) => !removed.has(m.id));
+    if (refetch) {
+      await act(async () => {
+        await result.current.refetch();
+      });
+    }
+    while (result.current.hasNextPage) {
+      await act(async () => {
+        await result.current.fetchNextPage();
+      });
+    }
 
-    expect(mockInvoke).toHaveBeenLastCalledWith("list_starred_messages", {
-      accountId: "account-1",
-      limit: STARRED_MESSAGES_PAGE_SIZE,
-      offset: STARRED_MESSAGES_PAGE_SIZE - 1,
-    });
+    // StarredView hides the unstarred rows itself until the refetch.
+    const shown = result.current.data.map((m) => m.id).filter((id) => !removed.has(id));
+    expect(shown).toEqual(starred.map((m) => m.id));
   });
 });

@@ -1,6 +1,7 @@
 use super::{
-    insert_message_row, MessageCursor, FOLDER_PAGE_AFTER_SQL, FOLDER_PAGE_SQL,
-    FOLDER_UNREAD_PAGE_AFTER_SQL, FOLDER_UNREAD_PAGE_SQL,
+    insert_message_row, starred_page_sql, MessageCursor, FOLDER_PAGE_AFTER_SQL, FOLDER_PAGE_SQL,
+    FOLDER_THREAD_WALK_SQL, FOLDER_UNREAD_AT_LEAST_SQL, FOLDER_UNREAD_PAGE_AFTER_SQL,
+    FOLDER_UNREAD_PAGE_SQL, THREAD_UNREAD_ACCOUNTS_SQL,
 };
 use crate::Store;
 use pebble_core::*;
@@ -204,6 +205,127 @@ fn folder_page_queries_use_the_date_index_without_sorting() {
             "{name} must not scan the folder table: {plan}"
         );
     }
+}
+
+#[test]
+fn unread_walk_and_starred_queries_use_their_indexes_without_sorting() {
+    let store = big_store();
+    store
+        .with_write(|conn| {
+            conn.execute_batch("UPDATE messages SET is_starred = 1 WHERE date % 20 = 0")?;
+            Ok(())
+        })
+        .unwrap();
+    // Statistics (`PRAGMA optimize`) must not change the choice.
+    for analyzed in [false, true] {
+        if analyzed {
+            store
+                .with_write(|conn| Ok(conn.execute_batch("ANALYZE")?))
+                .unwrap();
+        }
+        let checks = [
+            (
+                "unread count check",
+                plan(&store, FOLDER_UNREAD_AT_LEAST_SQL, &[&"inbox", &500]),
+                "COVERING INDEX idx_mf_folder_unread",
+            ),
+            (
+                "unread thread walk",
+                plan(&store, FOLDER_THREAD_WALK_SQL, &[&"inbox"]),
+                "COVERING INDEX idx_mf_folder_date",
+            ),
+            (
+                "thread unread probe",
+                plan(&store, THREAD_UNREAD_ACCOUNTS_SQL, &[&"inbox", &"t00001"]),
+                "idx_mf_folder_unread_thread (folder_id=? AND thread_key=?)",
+            ),
+            (
+                "starred first page",
+                plan(&store, &starred_page_sql(false), &[&"acct", &50, &0]),
+                "idx_messages_starred_date (account_id=?)",
+            ),
+            (
+                "starred keyset page",
+                plan(
+                    &store,
+                    &starred_page_sql(true),
+                    &[&"acct", &50, &0, &5000i64, &"m10000"],
+                ),
+                "idx_messages_starred_date (account_id=? AND (date,id)<(?,?))",
+            ),
+        ];
+        for (name, plan, index) in checks {
+            assert!(plan.contains(index), "{name} must use {index}: {plan}");
+            assert!(
+                !plan.contains("TEMP B-TREE"),
+                "{name} must not sort: {plan}"
+            );
+        }
+    }
+}
+
+#[test]
+fn starred_cursor_pages_match_offset_pages_and_survive_unstarring() {
+    let store = big_store();
+    store.insert_account(&account("other")).unwrap();
+    store
+        .with_write(|conn| {
+            conn.execute_batch(
+                "UPDATE messages SET is_starred = 1 WHERE date % 20 IN (0, 1);
+                 UPDATE messages SET is_deleted = 1 WHERE date % 100 = 0;
+                 UPDATE messages SET account_id = 'other' WHERE date % 100 = 20;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let all: Vec<_> = store
+        .list_starred_messages("acct", None, MESSAGES as u32, 0)
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.date, m.id))
+        .collect();
+    // 2000 starred, less 200 deleted and 200 in the other account.
+    assert_eq!(all.len(), 1600);
+    assert!(all.windows(2).all(|pair| pair[0] > pair[1]));
+
+    // An odd page size makes page ends fall inside date ties. The last row
+    // of each page is unstarred before the next page is read.
+    let mut seen = Vec::new();
+    let mut cursor: Option<MessageCursor> = None;
+    loop {
+        let page = store
+            .list_starred_messages("acct", cursor.as_ref(), 77, 0)
+            .unwrap();
+        let Some(last) = page.last() else { break };
+        store
+            .update_message_flags(&last.id, None, Some(false))
+            .unwrap();
+        cursor = Some(MessageCursor {
+            date: last.date,
+            id: last.id.clone(),
+        });
+        seen.extend(page.into_iter().map(|m| (m.date, m.id)));
+    }
+    assert_eq!(seen, all);
+
+    // Offset still applies, after the cursor when there is one.
+    let ids = |cursor: Option<&MessageCursor>, offset| {
+        store
+            .list_starred_messages("acct", cursor, 5, offset)
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.date, m.id))
+            .collect::<Vec<_>>()
+    };
+    let first = ids(None, 0);
+    let after = MessageCursor {
+        date: first[1].0,
+        id: first[1].1.clone(),
+    };
+    assert_eq!(first, all[..5]);
+    assert_eq!(ids(None, 3), all[3..8]);
+    assert_eq!(ids(Some(&after), 0), all[2..7]);
+    assert_eq!(ids(Some(&after), 3), all[5..10]);
 }
 
 #[test]

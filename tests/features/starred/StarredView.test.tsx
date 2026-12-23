@@ -133,7 +133,7 @@ describe("StarredView", () => {
 
     render(<StarredView />);
 
-    expect(useStarredMessagesQuery).toHaveBeenCalledWith("account-1", 0);
+    expect(useStarredMessagesQuery).toHaveBeenCalledWith("account-1");
     expect(screen.getByRole("button", { name: "Load More" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Load More" }));
@@ -234,7 +234,7 @@ describe("StarredView", () => {
     rerender(<StarredView />);
 
     expect(screen.queryByTestId("message-detail")).toBeNull();
-    expect(useStarredMessagesQuery).toHaveBeenLastCalledWith("account-2", 0);
+    expect(useStarredMessagesQuery).toHaveBeenLastCalledWith("account-2");
   });
 
   it("keeps loaded messages visible when fetching another starred page fails", () => {

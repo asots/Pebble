@@ -1,26 +1,29 @@
 use super::*;
 
 impl Store {
+    /// Newest-first page of an account's starred messages. With `cursor`,
+    /// returns messages strictly older than it, as in
+    /// [`Store::list_messages_page`].
     pub fn list_starred_messages(
         &self,
         account_id: &str,
+        cursor: Option<&MessageCursor>,
         limit: u32,
         offset: u32,
     ) -> Result<Vec<MessageSummary>> {
         self.with_read(|conn| {
-            let sql = format!(
-                "SELECT {MSG_SUMMARY_SELECT} FROM messages m
-                 WHERE m.account_id = ?1 AND m.is_starred = 1 AND m.is_deleted = 0
-                 ORDER BY m.date DESC, m.id DESC
-                 LIMIT ?2 OFFSET ?3"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows =
-                stmt.query_map(params![account_id, limit, offset], row_to_message_summary)?;
-            let mut messages = Vec::new();
-            for row in rows {
-                messages.push(row?);
-            }
+            let mut stmt = conn.prepare_cached(&starred_page_sql(cursor.is_some()))?;
+            let messages = match cursor {
+                Some(cursor) => stmt
+                    .query_map(
+                        params![account_id, limit, offset, cursor.date, cursor.id],
+                        row_to_message_summary,
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+                None => stmt
+                    .query_map(params![account_id, limit, offset], row_to_message_summary)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            };
             Ok(messages)
         })
     }
