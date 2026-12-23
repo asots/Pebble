@@ -34,6 +34,10 @@ function hasActiveFilters(filters: AdvancedSearchQuery): boolean {
   );
 }
 
+/** Wait before the first type-ahead search. A search takes a few milliseconds,
+ *  so this only has to skip what is still being typed. */
+const SEARCH_DEBOUNCE_MS = 100;
+
 export default function SearchView() {
   const { t } = useTranslation();
   const [query, setQuery] = useState("");
@@ -110,7 +114,7 @@ export default function SearchView() {
     }
   }, [filters]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Debounced type-ahead search (300ms after last keystroke)
+  // Debounced type-ahead search
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     if (debounceRef.current) clearTimeout(debounceRef.current);
@@ -118,7 +122,7 @@ export default function SearchView() {
     if (!trimmed && !hasActiveFilters(filters)) return;
     debounceRef.current = setTimeout(() => {
       doSearch();
-    }, 300);
+    }, SEARCH_DEBOUNCE_MS);
     return () => { if (debounceRef.current) clearTimeout(debounceRef.current); };
   }, [query]); // eslint-disable-line react-hooks/exhaustive-deps
 
