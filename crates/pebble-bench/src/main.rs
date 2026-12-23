@@ -162,7 +162,9 @@ fn bench_lists(report: &mut Report, store: &Store, messages: usize) -> Result<()
     }
 
     report.measure("starred: first page", 50, || {
-        Ok(store.list_starred_messages(ACCOUNT_ID, PAGE, 0)?.len())
+        Ok(store
+            .list_starred_messages(ACCOUNT_ID, None, PAGE, 0)?
+            .len())
     })?;
     report.measure("unread counts", 50, || {
         Ok(store.get_folder_unread_counts(ACCOUNT_ID)?.len())
