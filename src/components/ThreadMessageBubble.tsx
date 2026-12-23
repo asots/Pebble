@@ -3,9 +3,12 @@ import { ChevronDown, ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { getRenderedHtml } from "@/lib/api";
 import type { Message, PrivacyMode, RenderedHtml } from "@/lib/api";
+import { queryClient } from "@/lib/query-client";
 import { defaultPrivacyMode } from "@/lib/privacyMode";
 import { sanitizeHtml } from "@/lib/sanitizeHtml";
 import { formatDateTime } from "@/lib/formatDate";
+import { useMissingBody } from "@/hooks/useMissingBody";
+import MissingBody from "./MissingBody";
 import { ShadowDomEmail } from "./ShadowDomEmail";
 import ContactAddressAction from "./ContactAddressAction";
 import MessageParticipants from "./MessageParticipants";
@@ -13,6 +16,10 @@ import AttachmentList from "./AttachmentList";
 import ResumeDraftButton from "./ResumeDraftButton";
 import MoveToButton from "./MoveToButton";
 import "./message-reader.css";
+
+function reloadThread() {
+  void queryClient.invalidateQueries({ queryKey: ["threadMessages"] });
+}
 
 interface Props {
   message: Message;
@@ -35,18 +42,20 @@ export default function ThreadMessageBubble({ message, defaultExpanded = false }
     { label: t("thread.cc", "Cc:"), participants: message.cc_list ?? [] },
   ];
 
+  const { missing: bodyMissing, error: bodyError, retry: retryBody } = useMissingBody(message, expanded, reloadThread);
+
   useEffect(() => {
-    if (expanded && !rendered) {
+    if (expanded && !rendered && !bodyMissing) {
       const privacyMode = defaultPrivacyMode();
       getRenderedHtml(message.id, privacyMode)
         .then((html) => setRendered({ ...html, html: sanitizeHtml(html.html), privacyMode }))
         .catch((err) => console.warn("Failed to render thread message HTML", err));
     }
-  }, [expanded, rendered, message.id]);
+  }, [expanded, rendered, bodyMissing, message.id]);
 
   return (
     <div className="thread-bubble">
-      {message.is_draft && (
+      {message.is_draft && !bodyMissing && (
         <div className="thread-bubble__draft">
           <ResumeDraftButton messageId={message.id} />
         </div>
@@ -91,7 +100,9 @@ export default function ThreadMessageBubble({ message, defaultExpanded = false }
             </div>
             <MessageParticipants accountId={message.account_id} groups={contactParticipantsGroups} />
           </div>
-          {rendered?.html ? (
+          {bodyMissing ? (
+            <MissingBody error={bodyError} onRetry={retryBody} />
+          ) : rendered?.html ? (
             <ShadowDomEmail html={rendered.html} privacyMode={rendered.privacyMode} />
           ) : (
             <pre className="reader-plain-text">

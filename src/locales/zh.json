@@ -297,6 +297,9 @@
     "launchAtStartup": "开机时自动启动 Pebble",
     "autostartFailed": "更新开机自启动失败",
     "startHiddenToTray": "启动时隐藏到托盘",
+    "experimental": "实验性功能",
+    "headerFirstSync": "先列出邮件，再下载正文（实验性）",
+    "headerFirstSyncHint": "首次同步 IMAP 邮箱时，先立即列出邮件，正文随后在后台下载；打开尚未下载的邮件时会优先下载它。关闭此项后，已开始的下载仍会完成。",
     "closeBehavior": "关闭行为",
     "quitOnClose": "关闭窗口时退出应用",
     "folderCounts": "文件夹计数",
@@ -1074,6 +1077,11 @@
     "deleteMixedSuccess": "已删除 {{count}} 封邮件：本地草稿已永久删除，其余已移至废纸篓",
     "deletePartialFailure": "{{count}} 封邮件未能删除",
     "spamPartialFailure": "{{count}} 封邮件未能标记为垃圾邮件"
+  },
+  "messageBody": {
+    "loading": "正在下载邮件…",
+    "failed": "无法下载这封邮件的内容。",
+    "retry": "重试"
   },
   "messageDetail": {
     "body": "邮件正文",

@@ -46,6 +46,7 @@ const REALTIME_PREFERENCE_KEY = "pebble-realtime-mode";
 const REALTIME_PREFERENCES = new Set<RealtimePreference>(["realtime", "balanced", "battery", "manual"]);
 const NOTIFICATIONS_KEY = "pebble-notifications-enabled";
 const KEEP_RUNNING_BACKGROUND_KEY = "pebble-keep-running-background";
+const HEADER_FIRST_SYNC_KEY = "pebble-header-first-sync";
 const AUTO_CHECK_UPDATES_KEY = "pebble-auto-check-updates";
 export const BACKGROUND_IMAGE_STORAGE_KEY = "pebble-background-image-settings";
 const BACKGROUND_IMAGE_FITS = new Set<BackgroundImageFit>(["cover", "contain", "repeat"]);
@@ -140,6 +141,11 @@ export function readKeepRunningInBackgroundPreference(): boolean {
   return stored === null ? true : stored === "true";
 }
 
+/** Experimental, so off unless turned on. */
+export function readHeaderFirstSyncPreference(): boolean {
+  return profileLocalStorage.getItem(HEADER_FIRST_SYNC_KEY) === "true";
+}
+
 export function realtimePreferenceToPollInterval(mode: RealtimePreference): number {
   switch (mode) {
     case "realtime":
@@ -157,6 +163,7 @@ const initialRealtimeMode = readRealtimePreference();
 const initialNotificationsEnabled = readNotificationsEnabledPreference();
 const initialAutoCheckUpdates = readAutoCheckUpdatesPreference();
 const initialKeepRunningInBackground = readKeepRunningInBackgroundPreference();
+const initialHeaderFirstSync = readHeaderFirstSyncPreference();
 const initialStartHiddenToTray = readStartHiddenToTrayPreference();
 const initialLanguage = getInitialLanguage();
 const initialBackgroundImage = readBackgroundImageSettings();
@@ -192,6 +199,8 @@ interface UIState {
   setNotificationsEnabled: (enabled: boolean) => void;
   keepRunningInBackground: boolean;
   setKeepRunningInBackground: (enabled: boolean) => void;
+  headerFirstSync: boolean;
+  setHeaderFirstSync: (enabled: boolean) => void;
   startHiddenToTray: boolean;
   setStartHiddenToTray: (enabled: boolean) => void;
   autoCheckUpdates: boolean;
@@ -253,6 +262,11 @@ export const useUIStore = create<UIState>((set, get) => ({
   setKeepRunningInBackground: (enabled) => {
     profileLocalStorage.setItem(KEEP_RUNNING_BACKGROUND_KEY, String(enabled));
     set({ keepRunningInBackground: enabled });
+  },
+  headerFirstSync: initialHeaderFirstSync,
+  setHeaderFirstSync: (enabled) => {
+    profileLocalStorage.setItem(HEADER_FIRST_SYNC_KEY, String(enabled));
+    set({ headerFirstSync: enabled });
   },
   autoCheckUpdates: initialAutoCheckUpdates,
   setAutoCheckUpdates: (enabled) => {

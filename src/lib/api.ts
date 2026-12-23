@@ -380,6 +380,11 @@ export async function getMessage(messageId: string): Promise<Message | null> {
   return invoke<Message | null>("get_message", { messageId });
 }
 
+/** Download the content of a message that is only listed so far. */
+export async function fetchMessageBody(messageId: string): Promise<void> {
+  return invoke<void>("fetch_message_body", { messageId });
+}
+
 /** Batch-fetch multiple messages in a single IPC call. */
 export async function getMessagesBatch(messageIds: string[]): Promise<Message[]> {
   return invoke<Message[]>("get_messages_batch", { messageIds });
@@ -529,6 +534,11 @@ export async function setNotificationsEnabled(enabled: boolean): Promise<void> {
 
 export async function setKeepRunningInBackground(enabled: boolean): Promise<void> {
   return invoke<void>("set_keep_running_in_background", { enabled });
+}
+
+/** Experimental: list IMAP history from headers, then download bodies. */
+export async function setHeaderFirstSync(enabled: boolean): Promise<void> {
+  return invoke<void>("set_header_first_sync", { enabled });
 }
 
 export async function getNotificationStatus(): Promise<NotificationStatus> {
