@@ -96,29 +96,9 @@ pub(crate) fn refresh_search_document_with_store(
     search: &TantivySearch,
     message_id: &str,
 ) -> std::result::Result<(), PebbleError> {
-    let ids = vec![message_id.to_string()];
+    let ids = [message_id.to_string()];
     store.add_search_pending(&ids, "index")?;
-    // Read-then-write must not interleave with a full rebuild, which could
-    // otherwise re-add a document this call removes.
-    let _guard = crate::commands::indexing::search_write_guard();
-
-    match store.get_message(message_id)? {
-        Some(message) if !message.is_deleted => {
-            let folder_ids = store.get_message_folder_ids(message_id)?;
-            if folder_ids.is_empty() {
-                search.remove_message(message_id)?;
-            } else {
-                search.index_message(&message, &folder_ids)?;
-            }
-        }
-        Some(_) | None => {
-            search.remove_message(message_id)?;
-        }
-    }
-
-    search.commit()?;
-    store.clear_search_pending(&ids)?;
-    Ok(())
+    crate::commands::indexing::refresh_index_from_store(store, search, &ids)
 }
 
 pub(crate) fn remove_search_documents(
@@ -130,11 +110,12 @@ pub(crate) fn remove_search_documents(
     }
     state.store.add_search_pending(message_ids, "remove")?;
     let _guard = crate::commands::indexing::search_write_guard();
+    let markers = state.store.get_search_pending_markers(message_ids)?;
     for message_id in message_ids {
         state.search.remove_message(message_id)?;
     }
     state.search.commit()?;
-    state.store.clear_search_pending(message_ids)?;
+    state.store.clear_search_pending_markers(&markers)?;
     Ok(())
 }
 
@@ -150,25 +131,7 @@ pub(crate) fn refresh_search_documents(
         return Ok(());
     }
     state.store.add_search_pending(message_ids, "index")?;
-    let _guard = crate::commands::indexing::search_write_guard();
-    for message_id in message_ids {
-        match state.store.get_message(message_id)? {
-            Some(message) if !message.is_deleted => {
-                let folder_ids = state.store.get_message_folder_ids(message_id)?;
-                if folder_ids.is_empty() {
-                    state.search.remove_message(message_id)?;
-                } else {
-                    state.search.index_message(&message, &folder_ids)?;
-                }
-            }
-            Some(_) | None => {
-                state.search.remove_message(message_id)?;
-            }
-        }
-    }
-    state.search.commit()?;
-    state.store.clear_search_pending(message_ids)?;
-    Ok(())
+    crate::commands::indexing::refresh_index_from_store(&state.store, &state.search, message_ids)
 }
 
 // Search upkeep after a mail change that is already saved. The change stands

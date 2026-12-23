@@ -6,6 +6,7 @@ use crate::pending_ops::PendingMailOpStatus;
 use crate::{Store, SQL_IN_CHUNK_SIZE};
 
 mod batch;
+mod changes;
 mod mutate;
 mod query;
 mod remote;

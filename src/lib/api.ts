@@ -320,6 +320,47 @@ export async function listMessages(
   });
 }
 
+/**
+ * Current rows of `messageIds` in a folder list, newest first. An id missing
+ * from the result is not in the list (any more).
+ */
+export async function listChangedMessages(
+  folderId: string,
+  messageIds: string[],
+  folderIds?: string[],
+  unreadOnly = false,
+): Promise<MessageSummary[]> {
+  return invoke<MessageSummary[]>("list_changed_messages", {
+    folderId,
+    folderIds,
+    messageIds,
+    unreadOnly,
+  });
+}
+
+/** Id, thread, `updated_at` and flag bits (1 read, 2 starred, 4 draft, 8 attachments). */
+export type MessageListRow = [string, string | null, number, number];
+
+/**
+ * Whether `rows`, the loaded part of a folder list, still matches the
+ * database. `complete`: the list has no further pages.
+ */
+export async function isMessageListCurrent(
+  folderId: string,
+  rows: MessageListRow[],
+  complete: boolean,
+  folderIds?: string[],
+  unreadOnly = false,
+): Promise<boolean> {
+  return invoke<boolean>("is_message_list_current", {
+    folderId,
+    folderIds,
+    unreadOnly,
+    rows,
+    complete,
+  });
+}
+
 /** Newest-first starred page; `before` and `offset` work as in `listMessages`. */
 export async function listStarredMessages(
   accountId: string,
