@@ -275,6 +275,16 @@ fn compress_uid_set_with_limit(uids: &[u32], max_chars: usize) -> Vec<String> {
     chunks
 }
 
+/// What is known about a message before its content is downloaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImapMessageInfo {
+    pub uid: u32,
+    /// RFC822.SIZE, or 0 when the server did not report it.
+    pub size: u32,
+    pub is_read: bool,
+    pub is_starred: bool,
+}
+
 /// How a set of messages should be downloaded given their RFC822.SIZE.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImapBodyFetchPlan {

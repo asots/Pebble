@@ -38,6 +38,8 @@ struct FakeMailbox {
     modseq: u64,
     /// MODSEQ of messages changed after the start; the rest are at 1.
     changed_at: HashMap<u32, u64>,
+    /// Another client reads this message while its body is downloaded.
+    read_during_download: Option<u32>,
 }
 
 impl FakeMailbox {
@@ -320,12 +322,18 @@ async fn serve(listener: TcpListener, mailbox: Shared) {
                 let (hang_up, refuse, response) = {
                     let mut mailbox = mailbox.lock().unwrap();
                     mailbox.commands.push(command.to_string());
+                    let response = respond(&mut mailbox, command);
+                    if upper.contains("BODY.PEEK[]") {
+                        if let Some(uid) = mailbox.read_during_download.take() {
+                            mailbox.mark_seen_elsewhere(uid);
+                        }
+                    }
                     let matches =
                         |prefix: Option<&str>| prefix.is_some_and(|p| upper.starts_with(p));
                     (
                         matches(mailbox.hang_up_on),
                         matches(mailbox.refuse),
-                        respond(&mut mailbox, command),
+                        response,
                     )
                 };
                 if hang_up {
@@ -1195,6 +1203,187 @@ async fn reconcile_restores_soft_deleted_messages_the_server_still_has() {
         .filter(|c| c.starts_with("UID SEARCH"))
         .count();
     assert_eq!(searches_before, searches_after);
+    let _ = worker.provider.disconnect().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn inbox_folder(store: &Store) -> pebble_core::Folder {
+    store
+        .list_folders("acct")
+        .unwrap()
+        .into_iter()
+        .find(|folder| folder.role == Some(pebble_core::FolderRole::Inbox))
+        .expect("inbox folder")
+}
+
+/// Every message FETCH made so far, without the UID set.
+fn fetch_items(mailbox: &Shared) -> Vec<String> {
+    mailbox
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .filter(|command| command.starts_with("UID FETCH"))
+        .map(|command| command.splitn(4, ' ').nth(3).unwrap().to_string())
+        .collect()
+}
+
+/// Size and flags share one FETCH per page; after it only bodies are
+/// fetched, one FETCH per batch of 50.
+#[tokio::test]
+async fn new_messages_cost_one_info_fetch_plus_one_fetch_per_body_batch() {
+    let mut on_server = messages(1..=120);
+    on_server[6].seen = true;
+    on_server[110].seen = true;
+    let mailbox: Shared = Arc::new(StdMutex::new(FakeMailbox {
+        uid_validity: 7,
+        messages: on_server,
+        ..Default::default()
+    }));
+    let port = start_fake_imap(Arc::clone(&mailbox)).await;
+    let store = harness_store();
+    let dir = tempfile_dir();
+    let (message_tx, mut message_rx) = mpsc::unbounded_channel();
+    let worker = harness_worker(port, Arc::clone(&store), &dir).with_message_tx(message_tx);
+    worker.provider.connect().await.unwrap();
+    worker.initial_sync().await.unwrap();
+
+    assert_eq!(
+        fetch_items(&mailbox),
+        vec![
+            "(UID FLAGS RFC822.SIZE)",
+            "(UID BODY.PEEK[])",
+            "(UID BODY.PEEK[])",
+            "(UID BODY.PEEK[])",
+        ]
+    );
+    let stored = store
+        .list_messages_by_folder(&inbox_folder(&store).id, 200, 0)
+        .unwrap();
+    assert_eq!(stored.len(), 120);
+    let mut read: Vec<&str> = stored
+        .iter()
+        .filter(|message| message.is_read)
+        .map(|message| message.subject.as_str())
+        .collect();
+    read.sort_unstable();
+    assert_eq!(read, vec!["Message 111", "Message 7"]);
+    // Announced once each, in the order they were downloaded.
+    let mut announced = Vec::new();
+    while let Ok(event) = message_rx.try_recv() {
+        announced.push(event.message.remote_id.parse::<u32>().unwrap());
+    }
+    assert_eq!(announced, (1..=120).collect::<Vec<_>>());
+    let _ = worker.provider.disconnect().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Flags are best effort: a server that refuses the combined FETCH still
+/// gets synced, with every message unread.
+#[tokio::test]
+async fn refused_flags_do_not_fail_the_sync() {
+    let mut on_server = messages(1..=2);
+    on_server[0].seen = true;
+    let mailbox: Shared = Arc::new(StdMutex::new(FakeMailbox {
+        uid_validity: 7,
+        messages: on_server,
+        refuse: Some("UID FETCH 1:2 (UID FLAGS"),
+        ..Default::default()
+    }));
+    let port = start_fake_imap(Arc::clone(&mailbox)).await;
+    let store = harness_store();
+    let dir = tempfile_dir();
+    let worker = harness_worker(port, Arc::clone(&store), &dir);
+    worker.provider.connect().await.unwrap();
+    worker.initial_sync().await.unwrap();
+
+    assert_eq!(
+        fetch_items(&mailbox),
+        vec![
+            "(UID FLAGS RFC822.SIZE)",
+            "(UID RFC822.SIZE)",
+            "(UID BODY.PEEK[])",
+        ]
+    );
+    assert_eq!(inbox_subjects(&store), vec!["Message 1", "Message 2"]);
+    assert!(!inbox_message(&store, "Message 1").is_read);
+    let _ = worker.provider.disconnect().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Flags are read before the bodies, so a message read elsewhere during the
+/// download is stored unread. The next reconcile must still see that change,
+/// also when it only asks for what changed since the last MODSEQ.
+#[tokio::test]
+async fn mail_read_elsewhere_during_its_download_is_corrected_by_reconcile() {
+    for condstore in [true, false] {
+        let mailbox: Shared = Arc::new(StdMutex::new(FakeMailbox {
+            uid_validity: 7,
+            messages: messages(1..=2),
+            condstore,
+            ..Default::default()
+        }));
+        let port = start_fake_imap(Arc::clone(&mailbox)).await;
+        let store = harness_store();
+        let dir = tempfile_dir();
+        let worker = harness_worker(port, Arc::clone(&store), &dir);
+        worker.provider.connect().await.unwrap();
+        worker.initial_sync().await.unwrap();
+        let inbox = inbox_folder(&store);
+        // Records the MODSEQ that later passes start from.
+        worker.reconcile_folder(&inbox).await.unwrap();
+
+        {
+            let mut mailbox = mailbox.lock().unwrap();
+            mailbox.messages.extend(messages(3..=3));
+            mailbox.read_during_download = Some(3);
+        }
+        worker.poll_new_messages().await.unwrap();
+        assert!(!inbox_message(&store, "Message 3").is_read);
+
+        // Too fresh to touch, and not forgotten because of that.
+        worker.reconcile_folder(&inbox).await.unwrap();
+        age_stored_messages(&store).await;
+        worker.reconcile_folder(&inbox).await.unwrap();
+
+        assert!(
+            inbox_message(&store, "Message 3").is_read,
+            "condstore {condstore}, commands: {:#?}",
+            mailbox.lock().unwrap().commands
+        );
+        assert!(!inbox_message(&store, "Message 2").is_read);
+        let _ = worker.provider.disconnect().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The connection drops in the FETCH that sizes new messages. async-imap
+/// reports that as an empty result; it must not pass for "nothing to
+/// download", or the cursor would move past mail that was never stored.
+#[tokio::test]
+async fn a_connection_dropped_while_sizing_does_not_skip_mail() {
+    let (mailbox, store, worker, dir, inbox) = synced_harness(2).await;
+    {
+        let mut mailbox = mailbox.lock().unwrap();
+        mailbox.messages.extend(messages(3..=3));
+        mailbox.hang_up_on = Some("UID FETCH 3 (UID FLAGS");
+    }
+
+    let result = worker.sync_imap_folder_with_cursor(&inbox, None).await;
+
+    assert!(result.is_err());
+    let cursor = worker
+        .stored_imap_folder_cursor_async(&inbox)
+        .await
+        .unwrap();
+    assert_eq!(cursor.last_uid, Some(2));
+
+    mailbox.lock().unwrap().hang_up_on = None;
+    worker.poll_new_messages().await.unwrap();
+    assert_eq!(
+        inbox_subjects(&store),
+        vec!["Message 1", "Message 2", "Message 3"]
+    );
     let _ = worker.provider.disconnect().await;
     let _ = std::fs::remove_dir_all(dir);
 }

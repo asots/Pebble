@@ -1,11 +1,16 @@
 use super::*;
+use std::collections::HashMap;
+
+/// Server-side `(is_read, is_starred)` by UID. A UID that is missing counts
+/// as unread and unstarred until the next flag reconcile.
+type InitialFlags = HashMap<u32, (bool, bool)>;
 
 impl SyncWorker {
     /// Download and store the messages among `uids` that are not stored yet.
     ///
     /// Existence is checked locally first so already-synced messages cost no
-    /// network traffic. Remaining messages are sized with `RFC822.SIZE`,
-    /// fetched in bounded batches, and anything above
+    /// network traffic. One FETCH gets size and flags of the remaining ones,
+    /// which are then fetched in bounded batches, and anything above
     /// [`MAX_IMAP_MESSAGE_BYTES`] is stored as a header-only placeholder.
     pub(super) async fn sync_uid_page(
         &self,
@@ -60,11 +65,7 @@ impl SyncWorker {
             return Ok(ImapStoreOutcome::default());
         }
 
-        let sizes = self
-            .provider
-            .inner()
-            .fetch_uid_sizes(&folder.remote_id, &missing)
-            .await?;
+        let (sizes, flags) = self.fetch_sizes_and_flags(folder, &missing).await?;
         let plan = plan_imap_body_batches(
             &sizes,
             MAX_IMAP_MESSAGE_BYTES,
@@ -80,7 +81,7 @@ impl SyncWorker {
                 .fetch_bodies_by_uids(&folder.remote_id, batch)
                 .await?;
             let stored = self
-                .store_fetched_messages(folder, raw_messages, notify_new)
+                .store_fetched_messages(folder, raw_messages, &flags, notify_new)
                 .await?;
             outcome.stored += stored.stored;
             outcome.failed_uids.extend(stored.failed_uids);
@@ -109,7 +110,7 @@ impl SyncWorker {
                 })
                 .collect();
             let stored = self
-                .store_fetched_messages(folder, placeholders, notify_new)
+                .store_fetched_messages(folder, placeholders, &flags, notify_new)
                 .await?;
             outcome.stored += stored.stored;
             outcome.failed_uids.extend(stored.failed_uids);
@@ -141,6 +142,53 @@ impl SyncWorker {
             }
         }
         Ok(outcome)
+    }
+
+    /// Size and flags of `uids`, read before any body so new messages start
+    /// with the server's read/star state. A change made on the server between
+    /// this and storing the message is applied by the next flag reconcile:
+    /// its MODSEQ is newer than the one recorded by the last reconcile, and
+    /// without CONDSTORE all flags are compared.
+    ///
+    /// Flags are best effort: messages the combined FETCH did not return are
+    /// asked for by size alone, and start unread and unstarred. A missing
+    /// message is not proof that it is gone, because async-imap reports a
+    /// refused FETCH, or one cut off by a dropped connection, as a short
+    /// result instead of an error.
+    async fn fetch_sizes_and_flags(
+        &self,
+        folder: &pebble_core::Folder,
+        uids: &[u32],
+    ) -> Result<(Vec<(u32, u32)>, InitialFlags)> {
+        let imap = self.provider.inner();
+        let messages = match imap
+            .fetch_uid_sizes_and_flags(&folder.remote_id, uids)
+            .await
+        {
+            Ok(messages) => messages,
+            Err(error) => {
+                warn!(
+                    "Failed to fetch initial IMAP flags for {}: {error}",
+                    folder.remote_id
+                );
+                Vec::new()
+            }
+        };
+        let mut sizes = Vec::with_capacity(uids.len());
+        let mut flags = InitialFlags::with_capacity(messages.len());
+        for info in messages {
+            sizes.push((info.uid, info.size));
+            flags.insert(info.uid, (info.is_read, info.is_starred));
+        }
+        let unanswered: Vec<u32> = uids
+            .iter()
+            .copied()
+            .filter(|uid| !flags.contains_key(uid))
+            .collect();
+        if !unanswered.is_empty() {
+            sizes.extend(imap.fetch_uid_sizes(&folder.remote_id, &unanswered).await?);
+        }
+        Ok((sizes, flags))
     }
 
     /// Backfill the full history of a folder that has no sync cursor yet,
@@ -437,20 +485,13 @@ impl SyncWorker {
         })
     }
 
-    /// Store a batch of raw fetched messages, resolving threads and
-    /// attachments. Returns the number of newly stored messages and the UIDs
-    /// that failed to parse or store (also recorded in `sync_failures`).
     /// Best-effort `(is_read, is_starred)` for freshly downloaded UIDs, so new
     /// messages start with the server's read/star state instead of waiting
     /// for the next flag reconcile. On error every UID falls back to
     /// unread/unstarred (the reconcile pass corrects it later).
-    async fn fetch_initial_flags(
-        &self,
-        mailbox: &str,
-        uids: &[u32],
-    ) -> std::collections::HashMap<u32, (bool, bool)> {
+    async fn fetch_initial_flags(&self, mailbox: &str, uids: &[u32]) -> InitialFlags {
         if uids.is_empty() {
-            return std::collections::HashMap::new();
+            return InitialFlags::new();
         }
         match self.provider.inner().fetch_flags(mailbox, uids).await {
             Ok(flags) => flags
@@ -459,15 +500,19 @@ impl SyncWorker {
                 .collect(),
             Err(error) => {
                 warn!("Failed to fetch initial IMAP flags for {mailbox}: {error}");
-                std::collections::HashMap::new()
+                InitialFlags::new()
             }
         }
     }
 
+    /// Store raw fetched messages, resolving threads and attachments.
+    /// Returns the number of newly stored messages and the UIDs that failed
+    /// to parse or store (also recorded in `sync_failures`).
     pub(super) async fn store_fetched_messages(
         &self,
         folder: &pebble_core::Folder,
         raw_messages: Vec<(u32, Vec<u8>)>,
+        initial_flags: &InitialFlags,
         notify_new: bool,
     ) -> Result<ImapStoreOutcome> {
         if raw_messages.is_empty() {
@@ -522,9 +567,6 @@ impl SyncWorker {
                 (uid, parsed)
             })
             .collect();
-
-        let new_uids: Vec<u32> = parsed_messages.iter().map(|(uid, _)| *uid).collect();
-        let initial_flags = self.fetch_initial_flags(&folder.remote_id, &new_uids).await;
 
         // Collect all referenced message-ID headers from this batch.
         let ref_ids = collect_ref_ids_from_parsed(&parsed_messages);

@@ -297,9 +297,32 @@ impl ImapProvider {
         Ok(fetched)
     }
 
+    /// Return size and flags of the requested UIDs without fetching any
+    /// message content. UIDs no longer on the server are omitted.
+    pub async fn fetch_uid_sizes_and_flags(
+        &self,
+        mailbox: &str,
+        uids: &[u32],
+    ) -> Result<Vec<ImapMessageInfo>> {
+        self.fetch_uid_info(mailbox, uids, "(UID FLAGS RFC822.SIZE)")
+            .await
+    }
+
     /// Return `(uid, RFC822.SIZE)` for the requested UIDs without fetching
     /// any message content. UIDs no longer on the server are omitted.
     pub async fn fetch_uid_sizes(&self, mailbox: &str, uids: &[u32]) -> Result<Vec<(u32, u32)>> {
+        let info = self
+            .fetch_uid_info(mailbox, uids, "(UID RFC822.SIZE)")
+            .await?;
+        Ok(info.iter().map(|info| (info.uid, info.size)).collect())
+    }
+
+    async fn fetch_uid_info(
+        &self,
+        mailbox: &str,
+        uids: &[u32],
+        query: &str,
+    ) -> Result<Vec<ImapMessageInfo>> {
         if uids.is_empty() {
             return Ok(Vec::new());
         }
@@ -308,18 +331,22 @@ impl ImapProvider {
             .as_mut()
             .ok_or_else(|| PebbleError::Network("Not connected".to_string()))?;
         select_mailbox(sess, mailbox).await?;
-        let mut sizes = Vec::with_capacity(uids.len());
+        let mut messages = Vec::with_capacity(uids.len());
         for uid_set in compress_uid_set(uids) {
-            let fetches =
-                Self::uid_fetch_collect(sess, &uid_set, "(UID RFC822.SIZE)", "UID FETCH SIZE")
-                    .await?;
+            let fetches = Self::uid_fetch_collect(sess, &uid_set, query, "UID FETCH SIZE").await?;
             for fetch in fetches {
                 if let Some(uid) = fetch.uid {
-                    sizes.push((uid, fetch.size.unwrap_or(0)));
+                    let (is_read, is_starred) = parse_flags(fetch.flags());
+                    messages.push(ImapMessageInfo {
+                        uid,
+                        size: fetch.size.unwrap_or(0),
+                        is_read,
+                        is_starred,
+                    });
                 }
             }
         }
-        Ok(sizes)
+        Ok(messages)
     }
 
     /// Run `UID SEARCH <criteria>` after selecting `mailbox`. Returns the
