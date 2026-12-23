@@ -8,8 +8,8 @@
   <body>
     <style id="splash-style">
       /* Boot splash: the Pebble logo and name in the middle, a thin loading
-         line along the bottom. When startup is done the line fills and the
-         splash fades into the app (App.tsx dismissSplash). During a database
+         line along the bottom. When startup is done the splash fades into the
+         app while the line fills (App.tsx dismissSplash). During a database
          upgrade the line shows real progress with a short status above it
          (src/main.tsx via window.__pebbleSplash). */
       #splash {
@@ -30,7 +30,7 @@
         user-select: none;
         -webkit-user-select: none;
         overflow: hidden;
-        transition: opacity .3s cubic-bezier(.4, 0, .2, 1);
+        transition: opacity .15s cubic-bezier(.4, 0, .2, 1);
       }
       /* Same surface as the app chrome. */
       html[data-theme="light"] #splash {
@@ -81,7 +81,7 @@
       #splash.is-done .splash-line-fill {
         width: 100% !important;
         animation: none;
-        transition: width .16s ease-out;
+        transition: width .15s ease-out;
       }
       #splash.is-migrating .splash-line-fill {
         animation: none;
