@@ -32,8 +32,34 @@ describe("createMailNewCoalescer", () => {
     return invalidate.mock.calls.map(([filters]) => (filters as { queryKey: unknown[] }).queryKey);
   }
 
-  it("coalesces a burst of events into one trailing invalidation per account", () => {
+  /** Take the leading flush, so what follows is coalesced. */
+  function busyCoalescer() {
     const coalescer = createMailNewCoalescer(queryClient);
+    coalescer.push(mailNew("warm-up", ["warm-up"]));
+    invalidate.mockClear();
+    return coalescer;
+  }
+
+  it("refreshes at once after a quiet spell and coalesces what follows", () => {
+    const coalescer = createMailNewCoalescer(queryClient);
+    const refreshes = () => invalidatedKeys().filter((key) => key[0] === "messages").length;
+
+    coalescer.push(mailNew("account-1"));
+    expect(refreshes()).toBe(1);
+    vi.advanceTimersByTime(100);
+    coalescer.push(mailNew("account-1"));
+    coalescer.push(mailNew("account-1"));
+    expect(refreshes()).toBe(1);
+    vi.advanceTimersByTime(500);
+    expect(refreshes()).toBe(2);
+
+    vi.advanceTimersByTime(500);
+    coalescer.push(mailNew("account-1"));
+    expect(refreshes()).toBe(3);
+  });
+
+  it("coalesces a burst of events into one trailing invalidation per account", () => {
+    const coalescer = busyCoalescer();
     for (let i = 0; i < 200; i += 1) {
       coalescer.push(mailNew(i % 2 ? "account-1" : "account-2"));
     }
@@ -53,7 +79,7 @@ describe("createMailNewCoalescer", () => {
   });
 
   it("flushes at the max wait during a continuous stream of events", () => {
-    const coalescer = createMailNewCoalescer(queryClient);
+    const coalescer = busyCoalescer();
     for (let elapsed = 0; elapsed < 2_000; elapsed += 100) {
       coalescer.push(mailNew("account-1"));
       vi.advanceTimersByTime(100);

@@ -90,11 +90,10 @@ describe("StatusBar realtime mail events", () => {
     mocks.mailState.activeAccountId = "account-1";
   });
 
-  it("invalidates message, thread, and account folder queries for new mail after coalescing", async () => {
+  it("invalidates message, thread, and account folder queries for new mail at once", async () => {
     render(<StatusBar />);
 
     await waitFor(() => expect(mocks.listeners.has("mail:new")).toBe(true));
-    vi.useFakeTimers();
 
     mocks.listeners.get("mail:new")?.({
       payload: {
@@ -107,10 +106,6 @@ describe("StatusBar realtime mail events", () => {
         received_at: 1_700_000_000,
       },
     });
-
-    expect(mocks.invalidateQueries).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(500);
-    vi.useRealTimers();
 
     expect(mocks.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["messages"], predicate: expect.any(Function) });
     expect(mocks.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["threads"], predicate: expect.any(Function) });
@@ -162,7 +157,10 @@ describe("StatusBar realtime mail events", () => {
 
     expect(mocks.uiState.setSyncStatus).toHaveBeenCalledWith("idle");
     expect(mocks.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["folders"] });
-    expect(mocks.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["messages"] });
+    // Message lists are compared with the database instead of reloaded.
+    expect(mocks.invalidateQueries).not.toHaveBeenCalledWith({ queryKey: ["messages"] });
+    await waitFor(() => expect(mocks.invalidateQueries)
+      .toHaveBeenCalledWith({ queryKey: ["messages"], type: "inactive" }));
     expect(mocks.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["threads"] });
     expect(mocks.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["folder-unread-counts"] });
   });
@@ -217,7 +215,10 @@ describe("StatusBar realtime mail events", () => {
 
     expect(mocks.uiState.setSyncStatus).not.toHaveBeenCalledWith("idle");
     expect(mocks.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["folders"] });
-    expect(mocks.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["messages"] });
+    // Message lists are compared with the database instead of reloaded.
+    expect(mocks.invalidateQueries).not.toHaveBeenCalledWith({ queryKey: ["messages"] });
+    await waitFor(() => expect(mocks.invalidateQueries)
+      .toHaveBeenCalledWith({ queryKey: ["messages"], type: "inactive" }));
     expect(mocks.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["threads"] });
     expect(mocks.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["folder-unread-counts"] });
   });

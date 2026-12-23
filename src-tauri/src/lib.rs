@@ -842,6 +842,8 @@ pub fn run() {
             commands::folders::get_imap_sync_folders,
             commands::folders::update_imap_sync_folders,
             commands::messages::query::list_messages,
+            commands::messages::query::list_changed_messages,
+            commands::messages::query::is_message_list_current,
             commands::messages::query::list_starred_messages,
             commands::messages::query::get_message,
             commands::messages::query::get_messages_batch,

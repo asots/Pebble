@@ -13,6 +13,11 @@ import { stopSync } from "@/lib/api";
 import { useSyncMutation } from "@/hooks/mutations/useSyncMutation";
 import { invalidateKanbanQueries } from "@/hooks/queries/useKanbanCardsQuery";
 import {
+  canMergeChangedMessages,
+  refreshOutdatedMessageLists,
+  syncChangedMessages,
+} from "@/hooks/queries/messageListSync";
+import {
   pendingMailOpsSummaryQueryKey,
   usePendingMailOpsSummary,
 } from "@/hooks/queries";
@@ -26,6 +31,10 @@ interface MailErrorPayload {
 interface MailNewPayload {
   account_id?: string;
   message_id?: string;
+  /** Every message this event covers; absent when there are too many. */
+  message_ids?: string[];
+  /** Sent instead of message_ids when stored messages changed. */
+  rethreaded_message_ids?: string[];
   folder_ids?: string[];
   thread_id?: string | null;
   subject?: string;
@@ -46,12 +55,16 @@ interface SyncCompletePayload {
 
 export const MAIL_NEW_DEBOUNCE_MS = 500;
 export const MAIL_NEW_MAX_WAIT_MS = 2_000;
+/** More changed messages than this reload the lists instead of being merged. */
+export const MAIL_NEW_MAX_MERGE = 200;
 
 interface PendingMailNewBatch {
   accountIds: Set<string>;
   folderIds: Set<string>;
   /** Some event carried no folder ids, so every list view must refresh. */
   allFolders: boolean;
+  /** The changed messages, or null when some event did not list them. */
+  messageIds: Set<string> | null;
 }
 
 function mailListQueryTouchesFolders(query: Query, folderIds: Set<string>) {
@@ -80,7 +93,15 @@ function trimInactiveMessagePages(queryClient: QueryClient, matches: (query: Que
   }
 }
 
-export function flushMailNewBatch(queryClient: QueryClient, batch: PendingMailNewBatch) {
+/**
+ * Refresh what a batch of `mail:new` events touched. Open message lists merge
+ * the changed messages; every other list is invalidated. Returns the work
+ * left for the open lists, to be run in order.
+ */
+export function flushMailNewBatch(
+  queryClient: QueryClient,
+  batch: PendingMailNewBatch,
+): (() => Promise<unknown>) | null {
   for (const accountId of batch.accountIds) {
     queryClient.invalidateQueries({ queryKey: ["folders", accountId] });
     queryClient.invalidateQueries({ queryKey: ["folder-unread-counts", accountId] });
@@ -89,16 +110,29 @@ export function flushMailNewBatch(queryClient: QueryClient, batch: PendingMailNe
   const matches = batch.allFolders
     ? () => true
     : (query: Query) => mailListQueryTouchesFolders(query, batch.folderIds);
-  if (!batch.allFolders && batch.folderIds.size === 0) return;
+  if (!batch.allFolders && batch.folderIds.size === 0) return null;
 
   trimInactiveMessagePages(queryClient, matches);
-  queryClient.invalidateQueries({ queryKey: ["messages"], predicate: matches });
+  const { messageIds } = batch;
+  const mergeable = !batch.allFolders && messageIds && messageIds.size <= MAIL_NEW_MAX_MERGE
+    ? queryClient.getQueryCache().findAll({ queryKey: ["messages"] })
+      .filter((query) => matches(query) && canMergeChangedMessages(query))
+    : [];
+  queryClient.invalidateQueries({
+    queryKey: ["messages"],
+    predicate: (query) => matches(query) && !mergeable.includes(query),
+  });
   queryClient.invalidateQueries({ queryKey: ["threads"], predicate: matches });
+  if (!messageIds || mergeable.length === 0) return null;
+  return () => Promise.all(
+    mergeable.map((query) => syncChangedMessages(queryClient, query, messageIds)),
+  );
 }
 
 /**
- * Coalesce bursts of `mail:new` events (e.g. a large initial sync) into one
- * scoped invalidation: trailing debounce, but flush at least every max wait.
+ * Refresh at once for the first `mail:new` after a quiet spell, and coalesce
+ * what follows (e.g. a large initial sync): trailing debounce, but flush at
+ * least every max wait.
  */
 export function createMailNewCoalescer(
   queryClient: QueryClient,
@@ -107,6 +141,10 @@ export function createMailNewCoalescer(
   let batch: PendingMailNewBatch | null = null;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let maxWaitTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Runs for `debounceMs` after a flush; events meanwhile are coalesced. */
+  let cooldownTimer: ReturnType<typeof setTimeout> | null = null;
+  // Merges run one after another, so an older answer never lands last.
+  let merges: Promise<unknown> = Promise.resolve();
 
   function clearTimers() {
     if (debounceTimer) clearTimeout(debounceTimer);
@@ -119,11 +157,15 @@ export function createMailNewCoalescer(
     clearTimers();
     const pending = batch;
     batch = null;
-    if (pending) flushMailNewBatch(queryClient, pending);
+    if (!pending) return;
+    if (cooldownTimer) clearTimeout(cooldownTimer);
+    cooldownTimer = setTimeout(() => { cooldownTimer = null; }, debounceMs);
+    const merge = flushMailNewBatch(queryClient, pending);
+    if (merge) merges = merges.then(merge).catch(() => undefined);
   }
 
   function push(payload: MailNewPayload | null | undefined) {
-    batch ??= { accountIds: new Set(), folderIds: new Set(), allFolders: false };
+    batch ??= { accountIds: new Set(), folderIds: new Set(), allFolders: false, messageIds: new Set() };
     if (payload?.account_id) batch.accountIds.add(payload.account_id);
     const folderIds = payload?.folder_ids?.filter((id) => typeof id === "string" && id) ?? [];
     if (folderIds.length === 0) {
@@ -131,18 +173,36 @@ export function createMailNewCoalescer(
     } else {
       folderIds.forEach((id) => batch!.folderIds.add(id));
     }
+    const messageIds = payload?.message_ids ?? payload?.rethreaded_message_ids;
+    if (!messageIds?.length) {
+      batch.messageIds = null;
+    } else {
+      messageIds.forEach((id) => batch!.messageIds?.add(id));
+    }
 
+    if (!cooldownTimer && !debounceTimer) {
+      flush();
+      return;
+    }
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(flush, debounceMs);
     maxWaitTimer ??= setTimeout(flush, maxWaitMs);
   }
 
+  /** Flush what is waiting and wait until the open lists have it. */
+  function settle() {
+    flush();
+    return merges;
+  }
+
   function cancel() {
     clearTimers();
+    if (cooldownTimer) clearTimeout(cooldownTimer);
+    cooldownTimer = null;
     batch = null;
   }
 
-  return { push, flush, cancel };
+  return { push, flush, settle, cancel };
 }
 
 export default function StatusBar() {
@@ -167,6 +227,8 @@ export default function StatusBar() {
   const [syncedCount, setSyncedCount] = useState(0);
   const activeAccountIdRef = useRef(activeAccountId);
   activeAccountIdRef.current = activeAccountId;
+  const coalescerRef = useRef<ReturnType<typeof createMailNewCoalescer> | null>(null);
+  const listCheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     syncStatusRef.current = syncStatus;
@@ -189,9 +251,28 @@ export default function StatusBar() {
     };
   }, [setLastMailError]);
 
+  // A pass can delete, restore or move mail without a mail:new. Rather than
+  // trust a "changed" flag, compare the open message lists with the database
+  // and reload only those that differ. The short wait lets mail:new events
+  // of the same pass be merged first.
+  function scheduleListCheck() {
+    listCheckTimerRef.current ??= setTimeout(() => {
+      listCheckTimerRef.current = null;
+      void (coalescerRef.current?.settle() ?? Promise.resolve())
+        .then(() => refreshOutdatedMessageLists(queryClient));
+    }, MAIL_NEW_DEBOUNCE_MS);
+  }
+
+  useEffect(() => () => {
+    if (!listCheckTimerRef.current) return;
+    clearTimeout(listCheckTimerRef.current);
+    listCheckTimerRef.current = null;
+    queryClient.invalidateQueries({ queryKey: ["messages"] });
+  }, [queryClient]);
+
   function refreshMailQueries() {
     queryClient.invalidateQueries({ queryKey: ["folders"] });
-    queryClient.invalidateQueries({ queryKey: ["messages"] });
+    scheduleListCheck();
     queryClient.invalidateQueries({ queryKey: ["threads"] });
     queryClient.invalidateQueries({ queryKey: ["folder-unread-counts"] });
     void invalidateKanbanQueries(queryClient);
@@ -241,6 +322,7 @@ export default function StatusBar() {
   // Listen for new mail events: incremental data refresh
   useEffect(() => {
     const coalescer = createMailNewCoalescer(queryClient);
+    coalescerRef.current = coalescer;
     const unlisten = listen<MailNewPayload>("mail:new", (event) => {
       coalescer.push(event.payload);
       const accountId = event.payload?.account_id;
@@ -252,6 +334,7 @@ export default function StatusBar() {
     return () => {
       // Deliver what already arrived rather than dropping it on unmount.
       coalescer.flush();
+      coalescerRef.current = null;
       unlisten.then((fn) => fn());
     };
   }, [queryClient]);
