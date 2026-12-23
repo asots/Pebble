@@ -5,10 +5,13 @@ use std::collections::{HashMap, HashSet};
 use crate::pending_ops::PendingMailOpStatus;
 use crate::{Store, SQL_IN_CHUNK_SIZE};
 
+mod batch;
 mod mutate;
 mod query;
 mod remote;
 
+#[cfg(test)]
+mod batch_tests;
 #[cfg(test)]
 mod list_perf_tests;
 #[cfg(test)]
@@ -19,6 +22,8 @@ mod sql_batching_tests;
 mod thread_listing_tests;
 #[cfg(test)]
 mod tombstone_tests;
+
+pub use batch::{MessageBatchObserver, MessageWrite};
 
 pub type FolderRemoteMessageState = (String, String, bool, bool, i64);
 
@@ -178,8 +183,9 @@ fn upsert_message_with_conn(conn: &rusqlite::Connection, msg: &Message) -> Resul
     // remote-id uniqueness triggers therefore see the row being updated as a
     // duplicate of itself. Update known local identities first, and only use
     // INSERT for genuinely new messages.
-    let updated = conn.execute(
-        "UPDATE messages SET
+    let updated = conn
+        .prepare_cached(
+            "UPDATE messages SET
            account_id = ?2,
            remote_id = ?3,
            message_id_header = ?4,
@@ -204,7 +210,8 @@ fn upsert_message_with_conn(conn: &rusqlite::Connection, msg: &Message) -> Resul
            created_at = ?23,
            updated_at = ?24
          WHERE id = ?1",
-        params![
+        )?
+        .execute(params![
             msg.id,
             msg.account_id,
             msg.remote_id,
@@ -229,8 +236,7 @@ fn upsert_message_with_conn(conn: &rusqlite::Connection, msg: &Message) -> Resul
             msg.deleted_at,
             msg.created_at,
             msg.updated_at,
-        ],
-    )?;
+        ])?;
     if updated == 0 {
         insert_message_row(conn, msg, &to_json, &cc_json, &bcc_json)?;
     } else {
@@ -584,41 +590,7 @@ impl Store {
     ) -> Result<()> {
         self.with_write(|conn| {
             let tx = conn.unchecked_transaction()?;
-            upsert_message_with_conn(&tx, msg)?;
-
-            tx.execute(
-                "DELETE FROM message_folders WHERE message_id = ?1",
-                params![msg.id],
-            )?;
-            tx.execute(
-                "DELETE FROM attachments WHERE message_id = ?1",
-                params![msg.id],
-            )?;
-
-            for folder_id in folder_ids {
-                tx.execute(
-                    "INSERT INTO message_folders (message_id, folder_id) VALUES (?1, ?2)",
-                    params![msg.id, folder_id],
-                )?;
-            }
-
-            for attachment in attachments {
-                tx.execute(
-                    "INSERT INTO attachments (id, message_id, filename, mime_type, size, local_path, content_id, is_inline)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![
-                        attachment.id,
-                        msg.id,
-                        attachment.filename,
-                        attachment.mime_type,
-                        attachment.size,
-                        attachment.local_path,
-                        attachment.content_id,
-                        attachment.is_inline as i32,
-                    ],
-                )?;
-            }
-
+            batch::replace_message_rows(&tx, msg, folder_ids, attachments)?;
             tx.commit()?;
             Ok(())
         })
