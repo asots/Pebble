@@ -14,6 +14,7 @@ members = [
     "crates/pebble-crypto",
     "crates/pebble-oauth",
     "crates/pebble-webdav",
+    "crates/pebble-bench",
 ]
 resolver = "2"
 

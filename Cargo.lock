@@ -4056,6 +4056,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pebble-bench"
+version = "0.3.1"
+dependencies = [
+ "pebble-core",
+ "pebble-privacy",
+ "pebble-search",
+ "pebble-store",
+ "tempfile",
+]
+
+[[package]]
 name = "pebble-core"
 version = "0.3.1"
 dependencies = [

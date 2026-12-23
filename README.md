@@ -239,7 +239,8 @@ Pebble/
 |   |-- pebble-notify-eval/ Evaluation tool for smart notifications
 |   |-- pebble-mcp/         Local MCP bridge (stdio) to the running app
 |   |-- pebble-translate/   Translation providers
-|   `-- pebble-webdav/      WebDAV backup
+|   |-- pebble-webdav/      WebDAV backup
+|   `-- pebble-bench/       Benchmark for lists, search and rendering
 |-- tests/                  Frontend tests
 `-- site/                   Project website and screenshots
 ```
