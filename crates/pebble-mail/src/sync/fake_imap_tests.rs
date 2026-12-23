@@ -9,6 +9,8 @@ use std::sync::Mutex as StdMutex;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
+mod undelivered;
+
 /// One message in the fake mailbox.
 #[derive(Clone)]
 struct FakeMessage {
@@ -40,6 +42,13 @@ struct FakeMailbox {
     changed_at: HashMap<u32, u64>,
     /// Another client reads this message while its body is downloaded.
     read_during_download: Option<u32>,
+    /// Bodies the server cannot read: a FETCH stops at the first of them and
+    /// ends with NO.
+    broken: HashSet<u32>,
+    /// Close the connection after this many bytes of a body FETCH.
+    cut_bodies_after: Option<usize>,
+    /// Another client expunges this message right after it was sized.
+    expunge_after_sizing: Option<u32>,
 }
 
 impl FakeMailbox {
@@ -188,6 +197,9 @@ fn respond(mailbox: &mut FakeMailbox, command: &str) -> Vec<u8> {
             if !wanted.contains(&message.uid) {
                 continue;
             }
+            if upper.contains("BODY.PEEK[]") && mailbox.broken.contains(&message.uid) {
+                break;
+            }
             if changed_since.is_some_and(|since| mailbox.message_modseq(message.uid) <= since) {
                 continue;
             }
@@ -245,8 +257,30 @@ fn respond(mailbox: &mut FakeMailbox, command: &str) -> Vec<u8> {
             }
         }
     } else if upper.starts_with("FETCH") {
-        // Sequence-number FETCH (UID/flags listings).
+        // Sequence-number FETCH: UID/flags listings, or whole messages.
+        let count = mailbox.messages.len() as u32;
+        let set = command.split_whitespace().nth(1).unwrap_or("");
+        let wanted = uids_in_set(set, &(1..=count).collect::<Vec<_>>());
         for (seq, message) in mailbox.messages.iter().enumerate() {
+            if upper.contains("BODY.PEEK[]") {
+                if wanted.contains(&(seq as u32 + 1)) {
+                    if mailbox.broken.contains(&message.uid) {
+                        break;
+                    }
+                    out.extend_from_slice(
+                        format!(
+                            "* {} FETCH (UID {} BODY[] {{{}}}\r\n",
+                            seq + 1,
+                            message.uid,
+                            message.raw.len()
+                        )
+                        .as_bytes(),
+                    );
+                    out.extend_from_slice(&message.raw);
+                    out.extend_from_slice(b")\r\n");
+                }
+                continue;
+            }
             push_line(
                 &mut out,
                 format!(
@@ -259,6 +293,28 @@ fn respond(mailbox: &mut FakeMailbox, command: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Whether a body FETCH includes a message the server cannot read.
+fn asks_for_broken(mailbox: &FakeMailbox, upper: &str) -> bool {
+    let mut words = upper.split_whitespace();
+    let by_uid = words.next() == Some("UID");
+    let set = words.nth(usize::from(by_uid)).unwrap_or("");
+    if by_uid {
+        let uids: Vec<u32> = mailbox.broken.iter().copied().collect();
+        // A range may name UIDs that no longer exist.
+        return uids_in_set(set, &uids)
+            .iter()
+            .any(|uid| mailbox.messages.iter().any(|message| message.uid == *uid));
+    }
+    let count = mailbox.messages.len() as u32;
+    uids_in_set(set, &(1..=count).collect::<Vec<_>>())
+        .iter()
+        .any(|seq| {
+            mailbox
+                .broken
+                .contains(&mailbox.messages[*seq as usize - 1].uid)
+        })
 }
 
 async fn serve(listener: TcpListener, mailbox: Shared) {
@@ -319,10 +375,18 @@ async fn serve(listener: TcpListener, mailbox: Shared) {
                         .await;
                     continue;
                 }
-                let (hang_up, refuse, response) = {
+                let (hang_up, refuse, broken, cut_after, response) = {
                     let mut mailbox = mailbox.lock().unwrap();
                     mailbox.commands.push(command.to_string());
                     let response = respond(&mut mailbox, command);
+                    let bodies = upper.contains("BODY.PEEK[]");
+                    let broken = bodies && asks_for_broken(&mailbox, &upper);
+                    let cut_after = mailbox.cut_bodies_after.filter(|_| bodies);
+                    if upper.contains("RFC822.SIZE") {
+                        if let Some(uid) = mailbox.expunge_after_sizing.take() {
+                            mailbox.messages.retain(|message| message.uid != uid);
+                        }
+                    }
                     if upper.contains("BODY.PEEK[]") {
                         if let Some(uid) = mailbox.read_during_download.take() {
                             mailbox.mark_seen_elsewhere(uid);
@@ -333,6 +397,8 @@ async fn serve(listener: TcpListener, mailbox: Shared) {
                     (
                         matches(mailbox.hang_up_on),
                         matches(mailbox.refuse),
+                        broken,
+                        cut_after,
                         response,
                     )
                 };
@@ -347,7 +413,19 @@ async fn serve(listener: TcpListener, mailbox: Shared) {
                         .await;
                     continue;
                 }
+                if let Some(cut_after) = cut_after {
+                    let _ = write
+                        .write_all(&response[..cut_after.min(response.len())])
+                        .await;
+                    return;
+                }
                 let _ = write.write_all(&response).await;
+                if broken {
+                    let _ = write
+                        .write_all(format!("{tag} NO message cannot be read\r\n").as_bytes())
+                        .await;
+                    continue;
+                }
                 if upper.starts_with("LOGOUT") {
                     let _ = write.write_all(b"* BYE logging out\r\n").await;
                     let _ = write

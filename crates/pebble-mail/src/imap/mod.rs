@@ -285,6 +285,18 @@ pub struct ImapMessageInfo {
     pub is_starred: bool,
 }
 
+/// Flags read by [`ImapProvider::fetch_flags_with_modseq`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImapFlagFetch {
+    /// `(uid, is_read, is_starred)` of every message the server returned.
+    pub flags: Vec<(u32, bool, bool)>,
+    /// Highest MODSEQ among them, 0 if the server did not report any.
+    pub highest_modseq: u64,
+    /// False when the server refused part of the request, so a message that
+    /// is missing from `flags` may still exist.
+    pub complete: bool,
+}
+
 /// How a set of messages should be downloaded given their RFC822.SIZE.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImapBodyFetchPlan {
