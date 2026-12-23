@@ -2,8 +2,9 @@
 //!
 //! A database that needs upgrading is migrated on a background thread after
 //! the window is up, so the splash can show progress instead of the app
-//! appearing frozen. The frontend polls [`get_startup_status`] and mounts the
-//! app once the stage is `ready`.
+//! appearing frozen. The frontend reads [`get_startup_status`], again on every
+//! [`STARTUP_STATUS_EVENT`] (and on a timer, in case one is missed), and
+//! mounts the app once the stage is `ready`.
 
 use std::sync::Mutex;
 
@@ -35,8 +36,11 @@ impl Default for StartupStatus {
     }
 }
 
+/// Emitted after the stage changed. Also in src/lib/startupGate.ts.
 pub const STARTUP_STATUS_EVENT: &str = "startup:status";
 
+/// Store the stage, then announce it: a frontend that reads the status when
+/// it hears the event must find the new stage.
 pub fn set_stage<R: Runtime>(app: &AppHandle<R>, stage: StartupStage) {
     if let Some(status) = app.try_state::<StartupStatus>() {
         if let Ok(mut current) = status.0.lock() {

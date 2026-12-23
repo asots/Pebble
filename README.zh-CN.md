@@ -239,7 +239,8 @@ Pebble/
 |   |-- pebble-notify-eval/ 智能通知评测工具
 |   |-- pebble-mcp/         本地 MCP 桥接（stdio）
 |   |-- pebble-translate/   翻译服务
-|   `-- pebble-webdav/      WebDAV 备份
+|   |-- pebble-webdav/      WebDAV 备份
+|   `-- pebble-bench/       列表、搜索和渲染的基准测试
 |-- tests/                  前端测试
 `-- site/                   项目网站与截图
 ```
