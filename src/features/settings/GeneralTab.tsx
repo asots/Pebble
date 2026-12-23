@@ -59,6 +59,9 @@ export default function GeneralTab() {
   const startHiddenToTray = useUIStore((s) => s.startHiddenToTray);
   const setStartHiddenToTray = useUIStore((s) => s.setStartHiddenToTray);
 
+  const headerFirstSync = useUIStore((s) => s.headerFirstSync);
+  const setHeaderFirstSync = useUIStore((s) => s.setHeaderFirstSync);
+
   const quitOnClose = !keepRunningInBackground;
   const toggleQuitOnClose = useCallback(() => {
     setKeepRunningInBackground(quitOnClose);
@@ -158,6 +161,17 @@ export default function GeneralTab() {
           checked={showUnreadCount}
           onChange={toggleUnreadCount}
           label={t("settings.showUnreadCount", "Show unread count badges in sidebar")}
+        />
+      </SettingsSection>
+
+      <SettingsSection
+        title={t("settings.experimental", "Experimental")}
+        description={t("settings.headerFirstSyncHint", "When an IMAP mailbox is synced for the first time, its messages are listed right away and their content follows in the background. Messages opened before that are downloaded first. Turning this off still finishes downloads already under way.")}
+      >
+        <Checkbox
+          checked={headerFirstSync}
+          onChange={() => setHeaderFirstSync(!headerFirstSync)}
+          label={t("settings.headerFirstSync", "List messages before downloading their content (experimental)")}
         />
       </SettingsSection>
 

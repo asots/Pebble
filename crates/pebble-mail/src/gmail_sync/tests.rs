@@ -22,6 +22,7 @@ fn gmail_test_message(id: &str, remote_id: &str) -> Message {
         body_text: String::new(),
         body_html_raw: String::new(),
         has_attachments: false,
+        body_state: pebble_core::BodyState::Complete,
         is_read: true,
         is_starred: true,
         is_draft: false,

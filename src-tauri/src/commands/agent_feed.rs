@@ -442,6 +442,7 @@ mod tests {
             body_text: String::new(),
             body_html_raw: String::new(),
             has_attachments: false,
+            body_state: pebble_core::BodyState::Complete,
             is_read: true,
             is_starred: false,
             is_draft: false,

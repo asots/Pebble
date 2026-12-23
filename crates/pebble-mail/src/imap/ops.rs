@@ -362,8 +362,8 @@ impl ImapProvider {
     }
 
     /// Fetch flags for a set of UIDs along with per-message MODSEQ values.
-    /// Returns `(flags_vec, highest_modseq)` where highest_modseq is the maximum
-    /// MODSEQ seen across all fetched messages (or 0 if the server did not return any).
+    /// The result says when the server refused part of it, so callers do not
+    /// record flags they never saw as applied.
     ///
     /// The UID set is compressed into ranges and split across several
     /// commands so each command line stays below server limits. MODSEQ is
@@ -372,9 +372,14 @@ impl ImapProvider {
         &self,
         mailbox: &str,
         uids: &[u32],
-    ) -> Result<(Vec<(u32, bool, bool)>, u64)> {
+    ) -> Result<ImapFlagFetch> {
+        let mut result = ImapFlagFetch {
+            flags: Vec::with_capacity(uids.len()),
+            highest_modseq: 0,
+            complete: true,
+        };
         if uids.is_empty() {
-            return Ok((Vec::new(), 0));
+            return Ok(result);
         }
 
         let mut guard = self.session.lock().await;
@@ -388,26 +393,21 @@ impl ImapProvider {
             "(UID FLAGS)"
         };
 
-        let mut highest = 0u64;
-        let mut results = Vec::with_capacity(uids.len());
         for uid_set in compress_uid_set(uids) {
-            let fetches = Self::uid_fetch_collect(sess, &uid_set, query, "UID FETCH FLAGS").await?;
-            for fetch in fetches {
+            let reply = Self::uid_fetch_collect(sess, &uid_set, query, "UID FETCH FLAGS").await?;
+            result.complete &= reply.refusal.is_none();
+            for fetch in reply.messages {
                 let Some(uid) = fetch.uid else {
-                    tracing::warn!(
-                        "Skipping flags for message without UID (seq={})",
-                        fetch.message
-                    );
+                    tracing::warn!("Skipping flags for message without UID");
                     continue;
                 };
-                if let Some(ms) = fetch.modseq {
-                    highest = highest.max(ms);
+                if let Some(modseq) = fetch.modseq {
+                    result.highest_modseq = result.highest_modseq.max(modseq);
                 }
-                let (is_read, is_starred) = parse_flags(fetch.flags());
-                results.push((uid, is_read, is_starred));
+                result.flags.push((uid, fetch.is_read, fetch.is_starred));
             }
         }
-        Ok((results, highest))
+        Ok(result)
     }
 
     /// Check if the server advertises the IDLE capability (RFC 2177).

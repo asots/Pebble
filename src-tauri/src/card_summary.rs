@@ -63,7 +63,7 @@ pub fn summary_input(store: &Store, event: &AgentEvent) -> Option<String> {
         return None;
     }
     let message = store.get_message(event.message_id.as_deref()?).ok()??;
-    if message.is_deleted {
+    if message.is_deleted || !message.body_state.is_complete() {
         return None;
     }
     // Leave out quoted history and the signature so the summary is about
@@ -280,6 +280,12 @@ mod tests {
             .ends_with("Hi, quick one"));
         assert!(summary_input(&store, &event(&store, "gm", "m2")).is_none());
         assert!(summary_input(&store, &event(&store, "work", "gone")).is_none());
+        // Only listed so far: there is nothing to summarize yet.
+        let mut listed = store.get_message("m1").unwrap().unwrap();
+        listed.id = "m3".into();
+        listed.body_state = pebble_core::BodyState::HeaderOnly;
+        store.insert_message(&listed, &[]).unwrap();
+        assert!(summary_input(&store, &event(&store, "work", "m3")).is_none());
     }
 
     #[test]

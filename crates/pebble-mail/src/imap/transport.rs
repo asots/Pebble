@@ -244,6 +244,131 @@ async fn read_search_response(
     Ok(uids)
 }
 
+/// One message of a FETCH reply, with the items the server sent for it.
+#[derive(Debug, Default)]
+pub(super) struct FetchedMessage {
+    pub(super) uid: Option<u32>,
+    pub(super) size: Option<u32>,
+    pub(super) modseq: Option<u64>,
+    pub(super) is_read: bool,
+    pub(super) is_starred: bool,
+    pub(super) body: Option<Vec<u8>>,
+    pub(super) header: Option<Vec<u8>>,
+}
+
+/// Everything the server sent for one FETCH.
+#[derive(Debug, Default)]
+pub(super) struct FetchReply {
+    pub(super) messages: Vec<FetchedMessage>,
+    /// Why the server ended the command with NO or BAD. `messages` may then
+    /// be missing some that are still in the mailbox.
+    pub(super) refusal: Option<String>,
+}
+
+/// `FETCH` / `UID FETCH` that tells a complete reply from a cut-off one.
+///
+/// async-imap's `fetch` streams end the same way on the tagged OK, on a
+/// tagged NO/BAD and when the connection closes, so a dropped or refused
+/// FETCH looks like "these messages do not exist". Here a closed connection
+/// is an error, and a refusal is reported next to what did arrive.
+pub(super) async fn fetch_strict(
+    sess: &mut ImapSession,
+    operation: &str,
+    command: &str,
+) -> Result<FetchReply> {
+    let tag = with_imap_timeout(
+        operation,
+        IMAP_COMMAND_TIMEOUT_SECS,
+        sess.run_command(command),
+    )
+    .await?;
+    let reply = read_fetch_response(sess, &tag, operation);
+    match tokio::time::timeout(Duration::from_secs(IMAP_COMMAND_TIMEOUT_SECS), reply).await {
+        Ok(result) => result,
+        Err(_) => Err(imap_timeout_error(
+            &format!("{operation} collect"),
+            IMAP_COMMAND_TIMEOUT_SECS,
+        )),
+    }
+}
+
+async fn read_fetch_response(
+    sess: &mut ImapSession,
+    tag: &async_imap::imap_proto::RequestId,
+    operation: &str,
+) -> Result<FetchReply> {
+    use async_imap::imap_proto::{Response, Status};
+
+    let mut reply = FetchReply::default();
+    loop {
+        let response = sess
+            .read_response()
+            .await
+            .ok_or_else(|| {
+                PebbleError::Network(format!(
+                    "{operation} failed: connection closed before the server finished"
+                ))
+            })?
+            .map_err(|e| PebbleError::Network(format!("{operation} failed: {e}")))?;
+        match response.parsed() {
+            Response::Fetch(_, attributes) => reply.messages.push(fetched_message(attributes)),
+            Response::Done {
+                tag: done_tag,
+                status,
+                information,
+                ..
+            } if done_tag == tag => {
+                if *status != Status::Ok {
+                    let refusal = format!(
+                        "server replied {status:?}: {}",
+                        information.as_deref().unwrap_or("")
+                    );
+                    tracing::warn!("{operation} refused: {refusal}");
+                    reply.refusal = Some(refusal);
+                }
+                return Ok(reply);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn fetched_message(
+    attributes: &[async_imap::imap_proto::types::AttributeValue<'_>],
+) -> FetchedMessage {
+    use async_imap::imap_proto::types::{AttributeValue, MessageSection, SectionPath};
+
+    let mut message = FetchedMessage::default();
+    for attribute in attributes {
+        match attribute {
+            AttributeValue::Uid(uid) => message.uid = Some(*uid),
+            AttributeValue::Rfc822Size(size) => message.size = Some(*size),
+            AttributeValue::ModSeq(modseq) => message.modseq = Some(*modseq),
+            AttributeValue::Flags(flags) => {
+                (message.is_read, message.is_starred) = parse_flags(
+                    flags
+                        .iter()
+                        .map(|flag| async_imap::types::Flag::from(flag.as_ref())),
+                );
+            }
+            AttributeValue::BodySection {
+                section: None,
+                data: Some(body),
+                ..
+            }
+            | AttributeValue::Rfc822(Some(body)) => message.body = Some(body.to_vec()),
+            AttributeValue::BodySection {
+                section: Some(SectionPath::Full(MessageSection::Header)),
+                data: Some(header),
+                ..
+            }
+            | AttributeValue::Rfc822Header(Some(header)) => message.header = Some(header.to_vec()),
+            _ => {}
+        }
+    }
+    message
+}
+
 /// Build a rustls TLS connector with bundled root certificates.
 pub(super) fn build_tls_connector(
     accept_invalid_certs: bool,

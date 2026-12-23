@@ -299,6 +299,9 @@
     "launchAtStartup": "Launch Pebble at system startup",
     "autostartFailed": "Failed to update launch at startup",
     "startHiddenToTray": "Start hidden to tray",
+    "experimental": "Experimental",
+    "headerFirstSync": "List messages before downloading their content (experimental)",
+    "headerFirstSyncHint": "When an IMAP mailbox is synced for the first time, its messages are listed right away and their content follows in the background. Messages opened before that are downloaded first. Turning this off still finishes downloads already under way.",
     "closeBehavior": "Close behavior",
     "quitOnClose": "Quit app when window is closed",
     "folderCounts": "Folder counts",
@@ -1099,6 +1102,11 @@
     "deletePartialFailure_other": "{{count}} messages could not be deleted",
     "spamPartialFailure_one": "{{count}} message could not be marked as spam",
     "spamPartialFailure_other": "{{count}} messages could not be marked as spam"
+  },
+  "messageBody": {
+    "loading": "Downloading message…",
+    "failed": "This message's content couldn't be downloaded.",
+    "retry": "Try again"
   },
   "messageDetail": {
     "body": "Message body",

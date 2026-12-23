@@ -2,6 +2,9 @@ import { create } from "zustand";
 import type { Message } from "@/lib/api";
 import type { DraftData } from "@/hooks/useComposeDraft";
 import { useUIStore, type ActiveView } from "./ui.store";
+import { toastError, useToastStore } from "./toast.store";
+import { ensureMessageBody, isBodyMissing } from "@/lib/messageBody";
+import i18n from "@/lib/i18n";
 
 export type ComposeMode = "new" | "reply" | "reply-all" | "forward";
 
@@ -30,6 +33,28 @@ interface ComposeState {
   confirmCloseCompose: () => void;
   cancelCloseCompose: () => void;
   discardComposeAndSetActiveView: (view: ActiveView) => void;
+}
+
+/** The latest reply that waits for the content of its original. */
+let waitingReply: symbol | null = null;
+
+/** Never quote a message whose content is not there yet: download it first. */
+async function openComposeWithBody(mode: ComposeMode, replyTo: Message, prefill: ComposePrefill | null) {
+  const request = Symbol(mode);
+  waitingReply = request;
+  const view = useUIStore.getState().activeView;
+  useToastStore.getState().addToast({
+    message: i18n.t("messageBody.loading", "Downloading message…"),
+    type: "info",
+  });
+  try {
+    const full = await ensureMessageBody(replyTo);
+    // Not when the user went on to something else.
+    if (waitingReply !== request || useUIStore.getState().activeView !== view) return;
+    useComposeStore.getState().openCompose(mode, full, prefill);
+  } catch (error) {
+    if (waitingReply === request) toastError(error, "messageBody.failed");
+  }
 }
 
 function getComposeResetState() {
@@ -65,6 +90,11 @@ export const useComposeStore = create<ComposeState>((set) => ({
   pendingView: null,
   setComposeDirty: (dirty) => set({ composeDirty: dirty }),
   openCompose: (mode, replyTo = null, prefill = null) => {
+    if (replyTo && isBodyMissing(replyTo)) {
+      void openComposeWithBody(mode, replyTo, prefill);
+      return;
+    }
+    waitingReply = null;
     const uiState = useUIStore.getState();
     if (isComposeDirty()) {
       set({ showComposeLeaveConfirm: true, pendingView: uiState.previousView,

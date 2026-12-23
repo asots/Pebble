@@ -47,6 +47,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 vi.mock("../../src/lib/api", () => ({
+  setHeaderFirstSync: vi.fn().mockResolvedValue(undefined),
   setNotificationsEnabled: mocks.setNotificationsEnabled,
   syncTitlebarTheme: mocks.syncTitlebarTheme,
 }));

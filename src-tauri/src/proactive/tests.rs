@@ -94,6 +94,7 @@ fn put_to(
         body_text: body.into(),
         body_html_raw: String::new(),
         has_attachments: false,
+        body_state: pebble_core::BodyState::Complete,
         is_read: false,
         is_starred: false,
         is_draft: false,
@@ -800,4 +801,40 @@ fn pruning_drops_old_finished_follow_ups() {
     prune(&store, NOW);
     assert!(store.get_thread_watch(&watch.id).unwrap().is_none());
     assert!(store.get_thread_watch(&open.id).unwrap().is_some());
+}
+
+/// Whether mail asks for a reply is decided once its content is there.
+#[test]
+fn mail_without_its_content_is_left_for_a_later_scan() {
+    let (store, account) = setup();
+    let prefs = NotifyPrefsRecord::default();
+    known(&store, "ann@friends.example");
+    let mut ask = put(
+        &store,
+        "ann@friends.example",
+        "Dinner on Friday?",
+        "Are you free at 7?",
+        30,
+        "t-ask",
+    );
+    ask.body_state = pebble_core::BodyState::HeaderOnly;
+    store
+        .hard_delete_messages(std::slice::from_ref(&ask.id))
+        .unwrap();
+    store.insert_message(&ask, &["inbox".to_string()]).unwrap();
+    assert!(find_awaiting_replies(&store, &account, &prefs, NOW).is_empty());
+    store
+        .complete_message_bodies(&[pebble_store::messages::BodyWrite {
+            message_id: ask.id.clone(),
+            snippet: ask.snippet.clone(),
+            body_text: ask.body_text.clone(),
+            body_html_raw: String::new(),
+            has_attachments: false,
+            attachments: Vec::new(),
+        }])
+        .unwrap();
+    assert_eq!(
+        find_awaiting_replies(&store, &account, &prefs, NOW).len(),
+        1
+    );
 }

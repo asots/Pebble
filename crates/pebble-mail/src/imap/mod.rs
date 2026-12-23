@@ -233,6 +233,11 @@ pub const MAX_IMAP_MESSAGE_BYTES: u32 = 50 * 1024 * 1024;
 pub(crate) const IMAP_BODY_BATCH_MAX_MESSAGES: usize = 50;
 pub(crate) const IMAP_BODY_BATCH_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
+/// The headers a message is listed and threaded by. The others are only
+/// needed with the body, and are often ten times as long.
+pub(crate) const LISTED_HEADER_FIELDS: &str =
+    "DATE SUBJECT FROM TO CC BCC MESSAGE-ID IN-REPLY-TO REFERENCES";
+
 /// Compress UIDs into IMAP sequence-set syntax (`1:5,7,9:12`), split into
 /// chunks whose textual length never exceeds [`MAX_UID_SET_CHARS`].
 /// Input order and duplicates do not matter; UID 0 (invalid) is dropped.
@@ -283,6 +288,18 @@ pub struct ImapMessageInfo {
     pub size: u32,
     pub is_read: bool,
     pub is_starred: bool,
+}
+
+/// Flags read by [`ImapProvider::fetch_flags_with_modseq`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImapFlagFetch {
+    /// `(uid, is_read, is_starred)` of every message the server returned.
+    pub flags: Vec<(u32, bool, bool)>,
+    /// Highest MODSEQ among them, 0 if the server did not report any.
+    pub highest_modseq: u64,
+    /// False when the server refused part of the request, so a message that
+    /// is missing from `flags` may still exist.
+    pub complete: bool,
 }
 
 /// How a set of messages should be downloaded given their RFC822.SIZE.

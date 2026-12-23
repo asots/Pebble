@@ -114,21 +114,10 @@ impl ImapProvider {
                         return Ok(Vec::new());
                     }
                     for uid_set in compress_uid_set(&fetch_uids) {
-                        let fetches =
+                        let reply =
                             Self::uid_fetch_collect($s, &uid_set, "(UID BODY.PEEK[])", "UID FETCH")
                                 .await?;
-                        for fetch in fetches {
-                            if let Some(uid) = fetch.uid {
-                                if let Some(body) = fetch.body() {
-                                    results.push((uid, body.to_vec()));
-                                }
-                            } else {
-                                tracing::warn!(
-                                    "Skipping message without UID (seq={})",
-                                    fetch.message
-                                );
-                            }
-                        }
+                        results.extend(raw_bodies(reply, "UID FETCH")?);
                     }
                 } else {
                     let start = if exists > limit {
@@ -215,29 +204,44 @@ impl ImapProvider {
         mailbox: &str,
         uids: &[u32],
     ) -> Result<Vec<(u32, Vec<u8>)>> {
-        self.fetch_uid_sections(mailbox, uids, UidSection::Body, true)
+        self.fetch_uid_sections(mailbox, uids, UidSection::Body, true, true)
             .await
     }
 
-    /// Fetch full message bodies for `uids`, tolerating UIDs that were
-    /// expunged in the meantime. Callers are expected to bound `uids` (see
-    /// [`plan_imap_body_batches`]).
+    /// Fetch full message bodies for `uids`. A UID that is missing from the
+    /// result was expunged in the meantime or could not be delivered:
+    /// callers must find out which before they treat it as handled. Callers
+    /// are expected to bound `uids` (see [`plan_imap_body_batches`]).
     pub async fn fetch_bodies_by_uids(
         &self,
         mailbox: &str,
         uids: &[u32],
     ) -> Result<Vec<(u32, Vec<u8>)>> {
-        self.fetch_uid_sections(mailbox, uids, UidSection::Body, false)
+        self.fetch_uid_sections(mailbox, uids, UidSection::Body, true, false)
+            .await
+    }
+
+    /// [`Self::fetch_bodies_by_uids`] on a session that already has `mailbox`
+    /// selected, which saves a round trip per batch. Only for a caller that
+    /// is the sole user of this connection and issued its last command for
+    /// the same mailbox.
+    pub(crate) async fn fetch_bodies_of_selected(
+        &self,
+        mailbox: &str,
+        uids: &[u32],
+    ) -> Result<Vec<(u32, Vec<u8>)>> {
+        self.fetch_uid_sections(mailbox, uids, UidSection::Body, false, false)
             .await
     }
 
     /// Fetch only the header section of `uids` (used for oversized messages).
+    /// Missing UIDs mean the same as in [`Self::fetch_bodies_by_uids`].
     pub async fn fetch_headers_by_uids(
         &self,
         mailbox: &str,
         uids: &[u32],
     ) -> Result<Vec<(u32, Vec<u8>)>> {
-        self.fetch_uid_sections(mailbox, uids, UidSection::Header, false)
+        self.fetch_uid_sections(mailbox, uids, UidSection::Header, true, false)
             .await
     }
 
@@ -246,6 +250,7 @@ impl ImapProvider {
         mailbox: &str,
         uids: &[u32],
         section: UidSection,
+        select: bool,
         strict: bool,
     ) -> Result<Vec<(u32, Vec<u8>)>> {
         if uids.is_empty() {
@@ -259,13 +264,15 @@ impl ImapProvider {
         let sess = guard
             .as_mut()
             .ok_or_else(|| PebbleError::Network("Not connected".to_string()))?;
-        let _ = select_mailbox(sess, mailbox).await?;
+        if select {
+            select_mailbox(sess, mailbox).await?;
+        }
         let requested: HashSet<_> = uids.iter().copied().collect();
         let mut fetched = Vec::with_capacity(requested.len());
         let mut fetched_uids = HashSet::with_capacity(requested.len());
         for uid_set in compress_uid_set(uids) {
-            let fetches = Self::uid_fetch_collect(sess, &uid_set, query, "UID FETCH").await?;
-            for fetch in fetches {
+            let reply = Self::uid_fetch_collect(sess, &uid_set, query, "UID FETCH").await?;
+            for fetch in reply.messages {
                 let Some(uid) = fetch.uid else {
                     continue;
                 };
@@ -273,8 +280,8 @@ impl ImapProvider {
                     continue;
                 }
                 let bytes = match section {
-                    UidSection::Body => fetch.body(),
-                    UidSection::Header => fetch.header(),
+                    UidSection::Body => fetch.body,
+                    UidSection::Header => fetch.header,
                 };
                 let Some(bytes) = bytes else {
                     if strict {
@@ -285,7 +292,7 @@ impl ImapProvider {
                     continue;
                 };
                 if fetched_uids.insert(uid) {
-                    fetched.push((uid, bytes.to_vec()));
+                    fetched.push((uid, bytes));
                 }
             }
         }
@@ -298,7 +305,8 @@ impl ImapProvider {
     }
 
     /// Return size and flags of the requested UIDs without fetching any
-    /// message content. UIDs no longer on the server are omitted.
+    /// message content. UIDs no longer on the server, or refused by it, are
+    /// omitted.
     pub async fn fetch_uid_sizes_and_flags(
         &self,
         mailbox: &str,
@@ -309,12 +317,56 @@ impl ImapProvider {
     }
 
     /// Return `(uid, RFC822.SIZE)` for the requested UIDs without fetching
-    /// any message content. UIDs no longer on the server are omitted.
+    /// any message content. UIDs no longer on the server, or refused by it,
+    /// are omitted.
     pub async fn fetch_uid_sizes(&self, mailbox: &str, uids: &[u32]) -> Result<Vec<(u32, u32)>> {
         let info = self
             .fetch_uid_info(mailbox, uids, "(UID RFC822.SIZE)")
             .await?;
         Ok(info.iter().map(|info| (info.uid, info.size)).collect())
+    }
+
+    /// Everything needed to list `uids` before their bodies are downloaded:
+    /// size, flags and the headers in [`LISTED_HEADER_FIELDS`]. Messages the
+    /// server did not return all of are omitted.
+    pub(crate) async fn fetch_listing(
+        &self,
+        mailbox: &str,
+        uids: &[u32],
+    ) -> Result<Vec<(ImapMessageInfo, Vec<u8>)>> {
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query =
+            format!("(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS ({LISTED_HEADER_FIELDS})])");
+        let requested: HashSet<u32> = uids.iter().copied().collect();
+        let mut guard = self.session.lock().await;
+        let sess = guard
+            .as_mut()
+            .ok_or_else(|| PebbleError::Network("Not connected".to_string()))?;
+        select_mailbox(sess, mailbox).await?;
+        let mut listed = Vec::with_capacity(uids.len());
+        for uid_set in compress_uid_set(uids) {
+            let reply =
+                Self::uid_fetch_collect(sess, &uid_set, &query, "UID FETCH HEADERS").await?;
+            for fetch in reply.messages {
+                let (Some(uid), Some(size), Some(header)) = (fetch.uid, fetch.size, fetch.header)
+                else {
+                    continue;
+                };
+                if !requested.contains(&uid) {
+                    continue;
+                }
+                let info = ImapMessageInfo {
+                    uid,
+                    size,
+                    is_read: fetch.is_read,
+                    is_starred: fetch.is_starred,
+                };
+                listed.push((info, header));
+            }
+        }
+        Ok(listed)
     }
 
     async fn fetch_uid_info(
@@ -333,15 +385,14 @@ impl ImapProvider {
         select_mailbox(sess, mailbox).await?;
         let mut messages = Vec::with_capacity(uids.len());
         for uid_set in compress_uid_set(uids) {
-            let fetches = Self::uid_fetch_collect(sess, &uid_set, query, "UID FETCH SIZE").await?;
-            for fetch in fetches {
+            let reply = Self::uid_fetch_collect(sess, &uid_set, query, "UID FETCH SIZE").await?;
+            for fetch in reply.messages {
                 if let Some(uid) = fetch.uid {
-                    let (is_read, is_starred) = parse_flags(fetch.flags());
                     messages.push(ImapMessageInfo {
                         uid,
                         size: fetch.size.unwrap_or(0),
-                        is_read,
-                        is_starred,
+                        is_read: fetch.is_read,
+                        is_starred: fetch.is_starred,
                     });
                 }
             }
@@ -429,6 +480,8 @@ impl ImapProvider {
     /// CONDSTORE flag delta: `UID FETCH 1:* (FLAGS) (CHANGEDSINCE modseq)`.
     /// Returns `(uid, is_read, is_starred)` for every message whose flags
     /// changed after `modseq`, plus the highest MODSEQ observed (0 if none).
+    /// A refused FETCH is an error, since the changes it left out would never
+    /// be asked for again.
     pub async fn fetch_flags_changed_since(
         &self,
         mailbox: &str,
@@ -443,19 +496,23 @@ impl ImapProvider {
             return Ok((Vec::new(), 0));
         }
         let query = format!("(UID FLAGS) (CHANGEDSINCE {modseq})");
-        let fetches =
-            Self::uid_fetch_collect(sess, "1:*", &query, "UID FETCH CHANGEDSINCE").await?;
+        let operation = "UID FETCH CHANGEDSINCE";
+        let reply = Self::uid_fetch_collect(sess, "1:*", &query, operation).await?;
+        if let Some(refusal) = reply.refusal {
+            return Err(PebbleError::Network(format!(
+                "{operation} failed: {refusal}"
+            )));
+        }
         let mut highest = 0u64;
-        let mut results = Vec::with_capacity(fetches.len());
-        for fetch in fetches {
+        let mut results = Vec::with_capacity(reply.messages.len());
+        for fetch in reply.messages {
             let Some(uid) = fetch.uid else {
                 continue;
             };
             if let Some(ms) = fetch.modseq {
                 highest = highest.max(ms);
             }
-            let (is_read, is_starred) = parse_flags(fetch.flags());
-            results.push((uid, is_read, is_starred));
+            results.push((uid, fetch.is_read, fetch.is_starred));
         }
         Ok((results, highest))
     }
@@ -478,19 +535,9 @@ impl ImapProvider {
         if status.exists == 0 {
             return Ok((status, 0));
         }
-        let fetches = with_imap_timeout(
-            "FETCH * (UID)",
-            IMAP_COMMAND_TIMEOUT_SECS,
-            sess.fetch("*", "(UID)"),
-        )
-        .await?;
-        let fetches: Vec<async_imap::types::Fetch> = with_imap_timeout(
-            "FETCH * (UID) collect",
-            IMAP_COMMAND_TIMEOUT_SECS,
-            fetches.try_collect(),
-        )
-        .await?;
-        let highest = fetches
+        let reply = fetch_strict(sess, "FETCH * (UID)", "FETCH * (UID)").await?;
+        let highest = reply
+            .messages
             .iter()
             .filter_map(|fetch| fetch.uid)
             .max()
@@ -504,19 +551,8 @@ impl ImapProvider {
         uid_set: &str,
         query: &str,
         operation: &str,
-    ) -> Result<Vec<async_imap::types::Fetch>> {
-        let fetches = with_imap_timeout(
-            operation,
-            IMAP_COMMAND_TIMEOUT_SECS,
-            sess.uid_fetch(uid_set, query),
-        )
-        .await?;
-        with_imap_timeout(
-            &format!("{operation} collect"),
-            IMAP_COMMAND_TIMEOUT_SECS,
-            fetches.try_collect(),
-        )
-        .await
+    ) -> Result<FetchReply> {
+        fetch_strict(sess, operation, &format!("UID FETCH {uid_set} {query}")).await
     }
 
     /// Fetch the raw bytes of the messages whose sequence numbers fall within
@@ -532,33 +568,32 @@ impl ImapProvider {
         } else {
             format!("{start_seq}:{end_seq}")
         };
-        let fetches = with_imap_timeout(
-            "FETCH",
-            IMAP_COMMAND_TIMEOUT_SECS,
-            sess.fetch(&seq_set, "(UID BODY.PEEK[])"),
-        )
-        .await?;
-        let fetches: Vec<async_imap::types::Fetch> = with_imap_timeout(
-            "FETCH collect",
-            IMAP_COMMAND_TIMEOUT_SECS,
-            fetches.try_collect(),
-        )
-        .await?;
-        let mut results = Vec::with_capacity(fetches.len());
-        for fetch in fetches {
-            if let Some(uid) = fetch.uid {
-                if let Some(body) = fetch.body() {
-                    results.push((uid, body.to_vec()));
-                }
-            } else {
-                tracing::warn!("Skipping message without UID (seq={})", fetch.message);
-            }
-        }
-        Ok(results)
+        let command = format!("FETCH {seq_set} (UID BODY.PEEK[])");
+        let reply = fetch_strict(sess, "FETCH", &command).await?;
+        raw_bodies(reply, "FETCH")
     }
 
     /// Fetch flags for a set of UIDs. Returns `(uid, is_read, is_starred)`.
     pub async fn fetch_flags(&self, mailbox: &str, uids: &[u32]) -> Result<Vec<(u32, bool, bool)>> {
-        Ok(self.fetch_flags_with_modseq(mailbox, uids).await?.0)
+        Ok(self.fetch_flags_with_modseq(mailbox, uids).await?.flags)
     }
+}
+
+/// `(uid, raw_bytes)` of a FETCH that has to return everything it was asked
+/// for: a refusal is an error.
+fn raw_bodies(reply: FetchReply, operation: &str) -> Result<Vec<(u32, Vec<u8>)>> {
+    if let Some(refusal) = reply.refusal {
+        return Err(PebbleError::Network(format!(
+            "{operation} failed: {refusal}"
+        )));
+    }
+    let mut results = Vec::with_capacity(reply.messages.len());
+    for fetch in reply.messages {
+        match (fetch.uid, fetch.body) {
+            (Some(uid), Some(body)) => results.push((uid, body)),
+            (Some(_), None) => {}
+            (None, _) => tracing::warn!("Skipping message without UID"),
+        }
+    }
+    Ok(results)
 }

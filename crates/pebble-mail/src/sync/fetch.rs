@@ -44,10 +44,83 @@ impl MessageBatchObserver for ImapThreads {
 struct ImapMessageContext {
     uid: u32,
     repairing_incomplete: bool,
+    /// Stored from its headers; see [`Fetched::Headers`].
+    header_only: bool,
     signals: pebble_core::MailSignals,
 }
 
+/// What [`SyncWorker::store_fetched_messages`] is given for each message.
+#[derive(Clone, Copy)]
+pub(super) enum Fetched<'a> {
+    /// The whole message.
+    Messages,
+    /// Only headers; the message's size on the server by UID. The rows are
+    /// stored without a body and the body filler completes them later.
+    Headers(&'a HashMap<u32, u32>),
+}
+
 impl SyncWorker {
+    /// List the messages among `uids` that are not stored yet from their
+    /// headers, in one FETCH, and leave their bodies to the body filler.
+    ///
+    /// Whatever does not fit that path goes through [`Self::sync_uid_page`],
+    /// which owns every retry and failure rule: messages the server did not
+    /// list, headers that do not parse, messages too large to download, and
+    /// stored messages whose attachments went missing.
+    pub(super) async fn sync_uid_page_headers(
+        &self,
+        folder: &pebble_core::Folder,
+        uids: &[u32],
+    ) -> Result<ImapStoreOutcome> {
+        let account_id = self.base.account_id.clone();
+        let folder_id = folder.id.clone();
+        let remote_ids: Vec<String> = uids.iter().map(u32::to_string).collect();
+        let existing = blocking_store(&self.base.store, move |store| {
+            store.get_existing_remote_ids_in_folder(&account_id, &folder_id, &remote_ids)
+        })
+        .await?;
+        let (mut others, missing): (Vec<u32>, Vec<u32>) = uids
+            .iter()
+            .copied()
+            .partition(|uid| existing.contains(&uid.to_string()));
+
+        let listed = self
+            .provider
+            .inner()
+            .fetch_listing(&folder.remote_id, &missing)
+            .await?;
+        let mut flags = InitialFlags::with_capacity(listed.len());
+        let mut sizes = HashMap::with_capacity(listed.len());
+        let mut headers = Vec::with_capacity(listed.len());
+        for (info, header) in listed {
+            if info.size > MAX_IMAP_MESSAGE_BYTES || parse_raw_email(&header).is_err() {
+                continue;
+            }
+            // A UID the server returned twice is stored once.
+            if sizes.insert(info.uid, info.size).is_none() {
+                flags.insert(info.uid, (info.is_read, info.is_starred));
+                headers.push((info.uid, header));
+            }
+        }
+        others.extend(missing.iter().filter(|uid| !sizes.contains_key(uid)));
+
+        // Newest first, so that is also the order lists and search get them.
+        headers.sort_unstable_by_key(|(uid, _)| std::cmp::Reverse(*uid));
+        let mut outcome = self
+            .store_fetched_messages(folder, headers, &flags, Fetched::Headers(&sizes), false)
+            .await?;
+        if outcome.stored > 0 {
+            self.bodies.wake();
+        }
+        if !others.is_empty() {
+            others.sort_unstable();
+            let rest = self.sync_uid_page(folder, &others, false).await?;
+            outcome.stored += rest.stored;
+            outcome.failed_uids.extend(rest.failed_uids);
+        }
+        Ok(outcome)
+    }
+
     /// Download and store the messages among `uids` that are not stored yet.
     ///
     /// Existence is checked locally first so already-synced messages cost no
@@ -116,14 +189,24 @@ impl SyncWorker {
         );
 
         let mut outcome = ImapStoreOutcome::default();
-        for batch in &plan.batches {
-            let raw_messages = self
-                .provider
-                .inner()
-                .fetch_bodies_by_uids(&folder.remote_id, batch)
+        if sizes.len() < missing.len() {
+            let answered: HashSet<u32> = sizes.iter().map(|(uid, _)| *uid).collect();
+            let undelivered = self
+                .undelivered_uids(folder, &missing, |uid| answered.contains(&uid))
                 .await?;
+            outcome.failed_uids.extend(
+                self.record_undelivered(folder, undelivered, answered.is_empty())
+                    .await?,
+            );
+        }
+        for batch in &plan.batches {
+            let (raw_messages, undelivered) = self.fetch_bodies(folder, batch).await?;
+            outcome.failed_uids.extend(
+                self.record_undelivered(folder, undelivered, raw_messages.is_empty())
+                    .await?,
+            );
             let stored = self
-                .store_fetched_messages(folder, raw_messages, &flags, notify_new)
+                .store_fetched_messages(folder, raw_messages, &flags, Fetched::Messages, notify_new)
                 .await?;
             outcome.stored += stored.stored;
             outcome.failed_uids.extend(stored.failed_uids);
@@ -152,22 +235,21 @@ impl SyncWorker {
                 })
                 .collect();
             let stored = self
-                .store_fetched_messages(folder, placeholders, &flags, notify_new)
+                .store_fetched_messages(folder, placeholders, &flags, Fetched::Messages, notify_new)
                 .await?;
             outcome.stored += stored.stored;
             outcome.failed_uids.extend(stored.failed_uids);
 
-            let headerless: Vec<(u32, u32)> = plan
-                .oversized
-                .iter()
-                .copied()
-                .filter(|(uid, _)| !with_headers.contains(uid))
-                .collect();
+            let headerless = self
+                .undelivered_uids(folder, &oversized_uids, |uid| with_headers.contains(&uid))
+                .await?;
             if !headerless.is_empty() {
+                outcome.failed_uids.extend_from_slice(&headerless);
                 let account_id = self.base.account_id.clone();
                 let folder_id = folder.id.clone();
                 blocking_store(&self.base.store, move |store| {
-                    for (uid, size) in headerless {
+                    for uid in headerless {
+                        let size = sizes.get(&uid).copied().unwrap_or(0);
                         store.upsert_sync_failure(
                             &account_id,
                             &folder_id,
@@ -186,6 +268,141 @@ impl SyncWorker {
         Ok(outcome)
     }
 
+    /// Download one body batch. Also returns the UIDs that are still on the
+    /// server but were not delivered; UIDs expunged meanwhile are in neither.
+    ///
+    /// Some servers refuse the whole FETCH because of one broken message, so
+    /// what is missing is asked for again message by message.
+    pub(super) async fn fetch_bodies(
+        &self,
+        folder: &pebble_core::Folder,
+        batch: &[u32],
+    ) -> Result<(Vec<(u32, Vec<u8>)>, Vec<u32>)> {
+        let imap = self.provider.inner();
+        let mut messages = imap.fetch_bodies_by_uids(&folder.remote_id, batch).await?;
+        let mut delivered: HashSet<u32> = messages.iter().map(|(uid, _)| *uid).collect();
+        let missing = self
+            .undelivered_uids(folder, batch, |uid| delivered.contains(&uid))
+            .await?;
+        if missing.is_empty() || batch.len() == 1 {
+            return Ok((messages, missing));
+        }
+        let mut refused_in_a_row = 0;
+        for uid in &missing {
+            if refused_in_a_row >= MAX_REFUSED_BODIES_IN_A_ROW {
+                break;
+            }
+            let single = imap
+                .fetch_bodies_by_uids(&folder.remote_id, std::slice::from_ref(uid))
+                .await?;
+            if single.is_empty() {
+                refused_in_a_row += 1;
+            } else {
+                refused_in_a_row = 0;
+                delivered.insert(*uid);
+                messages.extend(single);
+            }
+        }
+        let undelivered = self
+            .undelivered_uids(folder, &missing, |uid| delivered.contains(&uid))
+            .await?;
+        Ok((messages, undelivered))
+    }
+
+    /// The UIDs among `requested` that a FETCH left out although the server
+    /// still has them. The others were expunged since they were listed. A
+    /// connection that died is an error here, so no cursor moves past mail
+    /// that was never downloaded.
+    async fn undelivered_uids(
+        &self,
+        folder: &pebble_core::Folder,
+        requested: &[u32],
+        delivered: impl Fn(u32) -> bool,
+    ) -> Result<Vec<u32>> {
+        let missing: Vec<u32> = requested
+            .iter()
+            .copied()
+            .filter(|uid| !delivered(*uid))
+            .collect();
+        if missing.is_empty() {
+            return Ok(missing);
+        }
+        let undelivered = self
+            .provider
+            .inner()
+            .existing_uids_among(&folder.remote_id, &missing)
+            .await?;
+        // An earlier failure of an expunged message has nothing left to retry.
+        let expunged: Vec<u32> = missing
+            .into_iter()
+            .filter(|uid| undelivered.binary_search(uid).is_err())
+            .collect();
+        let account_id = self.base.account_id.clone();
+        let folder_id = folder.id.clone();
+        blocking_store(&self.base.store, move |store| {
+            for uid in expunged {
+                store.clear_sync_failure(&account_id, &folder_id, &uid.to_string())?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(undelivered)
+    }
+
+    /// Record messages the server did not hand over as sync failures and
+    /// return them for the retry list.
+    ///
+    /// When it handed over nothing at all, the trouble is likely with the
+    /// server or the account (such as a download quota), not with these
+    /// messages. The sync then stops with an error, so the cursor stays here
+    /// instead of running through the whole mailbox, until they have failed
+    /// as often as a single message may.
+    async fn record_undelivered(
+        &self,
+        folder: &pebble_core::Folder,
+        uids: Vec<u32>,
+        nothing_delivered: bool,
+    ) -> Result<Vec<u32>> {
+        if uids.is_empty() {
+            return Ok(uids);
+        }
+        warn!(
+            "IMAP server did not deliver {} messages of {}",
+            uids.len(),
+            folder.name
+        );
+        let account_id = self.base.account_id.clone();
+        let folder_id = folder.id.clone();
+        let (uids, attempts) = blocking_store(&self.base.store, move |store| {
+            let mut attempts = i64::MAX;
+            for uid in &uids {
+                let remote_id = uid.to_string();
+                store.upsert_sync_failure(
+                    &account_id,
+                    &folder_id,
+                    &remote_id,
+                    "imap",
+                    "The server did not deliver this message",
+                )?;
+                let failure = store.get_sync_failure(&account_id, &folder_id, &remote_id)?;
+                attempts = attempts.min(failure.map_or(0, |failure| failure.attempts));
+            }
+            Ok((uids, attempts))
+        })
+        .await?;
+        if nothing_delivered
+            && uids.len() >= MAX_REFUSED_BODIES_IN_A_ROW
+            && attempts < MAX_IMAP_UID_RETRY_ATTEMPTS
+        {
+            return Err(PebbleError::Network(format!(
+                "IMAP server did not deliver any of {} messages in {}",
+                uids.len(),
+                folder.name
+            )));
+        }
+        Ok(uids)
+    }
+
     /// Size and flags of `uids`, read before any body so new messages start
     /// with the server's read/star state. A change made on the server between
     /// this and storing the message is applied by the next flag reconcile:
@@ -193,10 +410,9 @@ impl SyncWorker {
     /// without CONDSTORE all flags are compared.
     ///
     /// Flags are best effort: messages the combined FETCH did not return are
-    /// asked for by size alone, and start unread and unstarred. A missing
-    /// message is not proof that it is gone, because async-imap reports a
-    /// refused FETCH, or one cut off by a dropped connection, as a short
-    /// result instead of an error.
+    /// asked for by size alone, and start unread and unstarred. A message
+    /// that is missing after that is not proof that it is gone: the server
+    /// may have refused both.
     async fn fetch_sizes_and_flags(
         &self,
         folder: &pebble_core::Folder,
@@ -322,10 +538,25 @@ impl SyncWorker {
         cursor.scope_backfill_required = true;
 
         let mut total = 0u32;
-        for (index, page) in uids.rchunks(HISTORY_PAGE_SIZE as usize).enumerate() {
-            let outcome = self
-                .sync_uid_page(folder, page, notify_new && index == 0)
-                .await?;
+        let mut index = 0;
+        let mut rest = uids.as_slice();
+        while !rest.is_empty() {
+            let notify_page = notify_new && index == 0;
+            // Read for every page: turning the setting off takes effect here.
+            let header_first = !notify_page && self.header_first.load(Ordering::Relaxed);
+            let page_size = if header_first && index == 0 {
+                FIRST_HEADER_PAGE_SIZE
+            } else {
+                HISTORY_PAGE_SIZE as usize
+            };
+            let (older, page) = rest.split_at(rest.len().saturating_sub(page_size));
+            rest = older;
+            index += 1;
+            let outcome = if header_first {
+                self.sync_uid_page_headers(folder, page).await?
+            } else {
+                self.sync_uid_page(folder, page, notify_page).await?
+            };
             total += outcome.stored;
             add_imap_retry_uids(cursor, &outcome.failed_uids);
             cursor.backfill_floor_uid = page.first().copied();
@@ -437,6 +668,7 @@ impl SyncWorker {
                     body_text: parsed.body_text.clone(),
                     body_html_raw: parsed.body_html.clone(),
                     has_attachments: parsed.has_attachments,
+                    body_state: pebble_core::BodyState::Complete,
                     is_read: page_is_read,
                     is_starred: page_is_starred,
                     is_draft: false,
@@ -474,6 +706,16 @@ impl SyncWorker {
                     attachments,
                 });
             }
+        }
+
+        if let Err(error) = self
+            .check_uidvalidity_snapshot(folder, status, &snapshot)
+            .await
+        {
+            for entry in &snapshot {
+                cleanup_staged_attachment_files(&entry.attachments);
+            }
+            return Err(error);
         }
 
         let fresh_count = snapshot.len() as u32;
@@ -527,6 +769,44 @@ impl SyncWorker {
         })
     }
 
+    /// The snapshot replaces the folder, so it must hold every message the
+    /// server had when `status` was read. A message a FETCH left out would
+    /// otherwise be deleted here.
+    async fn check_uidvalidity_snapshot(
+        &self,
+        folder: &pebble_core::Folder,
+        status: crate::imap::ImapMailboxStatus,
+        snapshot: &[pebble_store::messages::ImapFolderSnapshotMessage],
+    ) -> Result<()> {
+        let (server_uids, current) = self
+            .provider
+            .inner()
+            .search_uids(&folder.remote_id, "ALL")
+            .await?;
+        if current.uid_validity != status.uid_validity {
+            return Err(PebbleError::Network(format!(
+                "UIDVALIDITY of {} changed again while it was downloaded",
+                folder.name
+            )));
+        }
+        let fetched: HashSet<&str> = snapshot
+            .iter()
+            .map(|entry| entry.message.remote_id.as_str())
+            .collect();
+        let missing = server_uids
+            .iter()
+            .filter(|uid| status.uid_next.is_none_or(|uid_next| **uid < uid_next))
+            .filter(|uid| !fetched.contains(uid.to_string().as_str()))
+            .count();
+        if missing > 0 {
+            return Err(PebbleError::Network(format!(
+                "IMAP server did not deliver {missing} messages of {}",
+                folder.name
+            )));
+        }
+        Ok(())
+    }
+
     /// Best-effort `(is_read, is_starred)` for freshly downloaded UIDs, so new
     /// messages start with the server's read/star state instead of waiting
     /// for the next flag reconcile. On error every UID falls back to
@@ -555,6 +835,7 @@ impl SyncWorker {
         folder: &pebble_core::Folder,
         raw_messages: Vec<(u32, Vec<u8>)>,
         initial_flags: &InitialFlags,
+        fetched: Fetched<'_>,
         notify_new: bool,
     ) -> Result<ImapStoreOutcome> {
         if raw_messages.is_empty() {
@@ -654,6 +935,15 @@ impl SyncWorker {
 
             let now = now_timestamp();
 
+            let remote_size = match fetched {
+                Fetched::Messages => 0,
+                Fetched::Headers(sizes) => sizes.get(&uid).copied().unwrap_or(0),
+            };
+            let body_state = match fetched {
+                Fetched::Messages => pebble_core::BodyState::Complete,
+                Fetched::Headers(_) => pebble_core::BodyState::HeaderOnly,
+            };
+
             // The thread id is computed while the batch is written.
             let mut msg = Message {
                 id: incomplete_attachments
@@ -676,6 +966,7 @@ impl SyncWorker {
                 body_text: parsed.body_text.clone(),
                 body_html_raw: parsed.body_html.clone(),
                 has_attachments: parsed.has_attachments,
+                body_state,
                 is_read: initial_flags.get(&uid).is_some_and(|(read, _)| *read),
                 is_starred: initial_flags.get(&uid).is_some_and(|(_, starred)| *starred),
                 is_draft: false,
@@ -722,9 +1013,11 @@ impl SyncWorker {
                 message: msg,
                 folder_ids,
                 attachments: parsed.attachments,
+                remote_size,
                 context: ImapMessageContext {
                     uid,
                     repairing_incomplete,
+                    header_only: !body_state.is_complete(),
                     signals: parsed.signals,
                 },
             });
@@ -809,21 +1102,28 @@ impl SyncWorker {
         })
         .await;
 
+        let mut listed = Vec::new();
         for stored in results {
             let ImapMessageContext {
                 uid,
                 repairing_incomplete,
+                header_only,
                 signals,
             } = stored.context;
             match stored.result {
                 Ok((message, folder_ids)) => {
                     outcome.stored += 1;
+                    if header_only {
+                        listed.push(message.id.clone());
+                    }
+                    // Without a body only search hears of the message now;
+                    // rules and signals run once, when it is complete.
                     // Notify listeners (e.g. search indexer) about the new message
                     self.base.emit_message(StoredMessage {
                         message,
                         folder_ids,
                         notify: notify_new && !repairing_incomplete,
-                        reconciliation: repairing_incomplete,
+                        reconciliation: repairing_incomplete || header_only,
                         signals,
                     });
                 }
@@ -833,5 +1133,6 @@ impl SyncWorker {
                 }
             }
         }
+        self.base.emit_list_refresh(vec![folder.id.clone()], listed);
     }
 }

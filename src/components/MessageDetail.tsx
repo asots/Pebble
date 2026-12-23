@@ -11,7 +11,9 @@ import SnoozePopover from "../features/inbox/SnoozePopover";
 import { ShadowDomEmail } from "./ShadowDomEmail";
 import TranslatePopover from "../features/translate/TranslatePopover";
 import MessageActionToolbar from "./MessageActionToolbar";
-import { useMessageLoader } from "@/hooks/useMessageLoader";
+import { revalidateMessage, useMessageLoader } from "@/hooks/useMessageLoader";
+import { useMissingBody } from "@/hooks/useMissingBody";
+import MissingBody from "./MissingBody";
 import { useBilingualTranslation } from "@/hooks/useBilingualTranslation";
 import { defaultPrivacyMode } from "@/lib/privacyMode";
 import { isMessageInKanban } from "@/hooks/queries/useKanbanCardsQuery";
@@ -85,6 +87,9 @@ export default function MessageDetail({ messageId, onBack, onReopen, folderRole 
   const translatePopover = useLatched<PopoverAnchor>(showTranslate);
 
   const { message, setMessage, rendered, loading, isStale, error, errorInfo } = useMessageLoader(messageId, privacyMode);
+  const { missing: bodyMissing, error: bodyError, retry: retryBody } = useMissingBody(
+    message, !isStale, (id) => revalidateMessage(id),
+  );
   const { bilingualMode, bilingualResult, bilingualLoading, handleBilingualToggle, resetBilingual } = useBilingualTranslation(messageId, rendered, message);
   const showSkeleton = useDelayedFlag(loading, { delayMs: SKELETON_DELAY_MS, minVisibleMs: SKELETON_MIN_VISIBLE_MS });
 
@@ -318,6 +323,7 @@ export default function MessageDetail({ messageId, onBack, onReopen, folderRole 
             label={t("messageActions.bilingualView", "Toggle bilingual view")}
             icon={<Languages size={16} />}
             pressed={bilingualMode}
+            disabled={bodyMissing}
             onClick={handleBilingualToggle}
           />
         </div>
@@ -331,7 +337,7 @@ export default function MessageDetail({ messageId, onBack, onReopen, folderRole 
         <h2 className="reader-title" title={message.subject || undefined}>
           {message.subject || t("inbox.noSubject", "(no subject)")}
         </h2>
-        {message.is_draft && <ResumeDraftButton messageId={messageId} />}
+        {message.is_draft && !bodyMissing && <ResumeDraftButton messageId={messageId} />}
         <div className="reader-sender-card">
           <div className="reader-sender-card__line">
             <span className="reader-sender-card__name">
@@ -357,7 +363,7 @@ export default function MessageDetail({ messageId, onBack, onReopen, folderRole 
       </div>
 
       {/* Privacy Banner */}
-      {rendered && (
+      {rendered && !bodyMissing && (
         <PrivacyBanner
           rendered={rendered}
           onLoadImages={handleLoadImages}
@@ -374,7 +380,9 @@ export default function MessageDetail({ messageId, onBack, onReopen, folderRole 
         aria-label={t("messageDetail.body", "Message body")}
         onContextMenu={handleContextMenu}
       >
-        {bilingualMode && bilingualLoading ? (
+        {bodyMissing ? (
+          <MissingBody error={bodyError} onRetry={retryBody} />
+        ) : bilingualMode && bilingualLoading ? (
           <div className="reader-body__status">{t("common.translating", "Translating...")}</div>
         ) : bilingualMode && bilingualResult ? (
           (bilingualResult as TranslateResult & { _isHtml?: boolean })._isHtml ? (

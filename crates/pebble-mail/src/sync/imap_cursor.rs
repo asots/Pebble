@@ -47,8 +47,13 @@ pub(super) struct ImapDeletionBaseline {
 /// Retry list bound; beyond it the oldest failures are only tracked in the
 /// `sync_failures` table.
 pub(super) const MAX_IMAP_RETRY_UIDS: usize = 10_000;
-/// Failures retried this many times are left to the `sync_failures` table.
+/// Failures retried on every sync this many times are then only retried
+/// every [`IMAP_UID_SLOW_RETRY_SECS`].
 pub(super) const MAX_IMAP_UID_RETRY_ATTEMPTS: i64 = 5;
+pub(super) const IMAP_UID_SLOW_RETRY_SECS: i64 = 3600;
+/// Bodies refused one after another before the rest of their batch is given
+/// up for now.
+pub(super) const MAX_REFUSED_BODIES_IN_A_ROW: usize = 3;
 
 pub(super) fn add_imap_retry_uids(cursor: &mut ImapFolderCursor, failed: &[u32]) {
     if failed.is_empty() {
@@ -331,6 +336,8 @@ pub(super) fn is_retryable_imap_connection_error(error: &PebbleError) -> bool {
         || lower.contains("tls close_notify")
         || lower.contains("unexpected eof")
         || lower.contains("unexpected-eof")
+        // The connection closed in the middle of a reply (tokio-util codec).
+        || lower.contains("bytes remaining in stream")
         || lower.contains("timed out")
         || lower == "not connected"
 }
@@ -372,6 +379,9 @@ pub(super) fn local_uids(
 
 /// Page size used when backfilling a folder's full history.
 pub(super) const HISTORY_PAGE_SIZE: u32 = 200;
+/// The first page when listing headers first: about what a list shows, so it
+/// is there after one short reply.
+pub(super) const FIRST_HEADER_PAGE_SIZE: usize = 50;
 
 /// Inclusive sequence-number ranges covering a mailbox from newest to
 /// oldest, each at most `page_size` messages long. `exists == 0` yields no

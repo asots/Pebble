@@ -12,6 +12,8 @@ pub(crate) struct NewMessage<T> {
     pub(crate) message: Message,
     pub(crate) folder_ids: Vec<String>,
     pub(crate) attachments: Vec<AttachmentData>,
+    /// See [`MessageWrite::remote_size`].
+    pub(crate) remote_size: u32,
     pub(crate) context: T,
 }
 
@@ -92,7 +94,15 @@ where
     let mut messages = Vec::with_capacity(batch.len());
     for new in batch {
         contexts.push(new.context);
-        messages.push((new.message, new.folder_ids, new.attachments));
+        messages.push((
+            MessageWrite {
+                message: new.message,
+                folder_ids: new.folder_ids,
+                attachments: Vec::new(),
+                remote_size: new.remote_size,
+            },
+            new.attachments,
+        ));
     }
     let count = contexts.len();
     let attachments_root = attachments_root.to_path_buf();
@@ -122,20 +132,17 @@ where
 fn stage_and_store(
     store: &Store,
     attachments_root: &Path,
-    messages: Vec<(Message, Vec<String>, Vec<AttachmentData>)>,
+    messages: Vec<(MessageWrite, Vec<AttachmentData>)>,
     observer: &mut impl MessageBatchObserver,
 ) -> Result<Vec<StoreResult>> {
     let mut writes = Vec::with_capacity(messages.len());
     // One entry per message: why staging failed, or `None` when it is in `writes`.
     let mut staging_errors = Vec::with_capacity(messages.len());
-    for (message, folder_ids, attachments) in messages {
-        match stage_message_attachments(attachments_root, &message.id, attachments) {
+    for (mut write, attachments) in messages {
+        match stage_message_attachments(attachments_root, &write.message.id, attachments) {
             Ok(attachments) => {
-                writes.push(MessageWrite {
-                    message,
-                    folder_ids,
-                    attachments,
-                });
+                write.attachments = attachments;
+                writes.push(write);
                 staging_errors.push(None);
             }
             Err(error) => staging_errors.push(Some(error.to_string())),

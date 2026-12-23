@@ -234,6 +234,8 @@ impl SyncWorker {
         // Step 2: flags. With CONDSTORE only messages changed since the
         // stored MODSEQ are fetched; otherwise flags for the local UIDs are
         // fetched using compressed UID ranges.
+        // The MODSEQ is only recorded when every flag asked for arrived.
+        let mut flags_complete = true;
         let remote_flags: Option<(Vec<RemoteFlagState>, u64)> = match status.highest_modseq {
             Some(server_modseq) if reconcile::can_skip_reconcile(stored_modseq, server_modseq) => {
                 debug!(
@@ -264,23 +266,25 @@ impl SyncWorker {
                             folder.name, e
                         );
                         let uids = local_uids(&local_state);
-                        let (flags, _) = self
+                        let fetched = self
                             .provider
                             .inner()
                             .fetch_flags_with_modseq(&folder.remote_id, &uids)
                             .await?;
-                        Some((flags, server_modseq))
+                        flags_complete = fetched.complete;
+                        Some((fetched.flags, server_modseq))
                     }
                 }
             }
             server_modseq => {
                 let uids = local_uids(&local_state);
-                let (flags, _) = self
+                let fetched = self
                     .provider
                     .inner()
                     .fetch_flags_with_modseq(&folder.remote_id, &uids)
                     .await?;
-                Some((flags, server_modseq.unwrap_or(0)))
+                flags_complete = fetched.complete;
+                Some((fetched.flags, server_modseq.unwrap_or(0)))
             }
         };
 
@@ -324,7 +328,7 @@ impl SyncWorker {
             // Advance MODSEQ only when every server change was applied, so
             // skipped messages (queued local changes, or touched in the last
             // minute) are looked at again on the next pass.
-            if pending.is_empty() && deferred == 0 && server_modseq > 0 {
+            if flags_complete && pending.is_empty() && deferred == 0 && server_modseq > 0 {
                 new_modseq = Some(server_modseq);
             }
         }
@@ -469,12 +473,21 @@ impl SyncWorker {
             .cloned()
             .collect();
         let uids: Vec<u32> = uid_by_id.iter().map(|(_, uid)| *uid).collect();
-        let (flags, _) = self
+        let fetched = self
             .provider
             .inner()
             .fetch_flags_with_modseq(&folder.remote_id, &uids)
             .await?;
-        let flags_by_uid: std::collections::HashMap<u32, (bool, bool)> = flags
+        if !fetched.complete {
+            // The caller records this check as done, so a message left out
+            // here would stay deleted for good.
+            return Err(PebbleError::Network(format!(
+                "Flags of wrongly deleted messages in {} were refused",
+                folder.name
+            )));
+        }
+        let flags_by_uid: std::collections::HashMap<u32, (bool, bool)> = fetched
+            .flags
             .into_iter()
             .map(|(uid, is_read, is_starred)| (uid, (is_read, is_starred)))
             .collect();

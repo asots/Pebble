@@ -537,7 +537,9 @@ impl SyncWorker {
     }
 
     /// Retry UIDs that previously failed, keeping only those that still fail
-    /// (and have retry attempts left) in the retry list.
+    /// in the retry list. After [`MAX_IMAP_UID_RETRY_ATTEMPTS`] a UID waits
+    /// [`IMAP_UID_SLOW_RETRY_SECS`] between attempts, but is never dropped:
+    /// nothing else would download it.
     pub(super) async fn retry_failed_imap_uids(
         &self,
         folder: &pebble_core::Folder,
@@ -550,23 +552,29 @@ impl SyncWorker {
         let account_id = self.base.account_id.clone();
         let folder_id = folder.id.clone();
         let candidates = pending.clone();
-        let retryable: Vec<u32> = blocking_store(&self.base.store, move |store| {
+        let (retryable, waiting) = blocking_store(&self.base.store, move |store| {
+            let now = now_timestamp();
             let mut retryable = Vec::with_capacity(candidates.len());
+            let mut waiting = Vec::new();
             for uid in candidates {
-                let attempts = store
-                    .get_sync_failure(&account_id, &folder_id, &uid.to_string())?
-                    .map_or(0, |failure| failure.attempts);
-                if attempts < MAX_IMAP_UID_RETRY_ATTEMPTS {
+                let failure = store.get_sync_failure(&account_id, &folder_id, &uid.to_string())?;
+                let wait = failure.is_some_and(|failure| {
+                    failure.attempts >= MAX_IMAP_UID_RETRY_ATTEMPTS
+                        && (0..IMAP_UID_SLOW_RETRY_SECS).contains(&(now - failure.updated_at))
+                });
+                if wait {
+                    waiting.push(uid);
+                } else {
                     retryable.push(uid);
                 }
             }
-            Ok(retryable)
+            Ok((retryable, waiting))
         })
         .await
-        .unwrap_or(pending);
+        .unwrap_or((pending, Vec::new()));
 
         let mut stored = 0;
-        let mut still_failed = Vec::new();
+        let mut still_failed = waiting;
         let pages: Vec<&[u32]> = retryable.chunks(HISTORY_PAGE_SIZE as usize).collect();
         for (index, page) in pages.iter().enumerate() {
             match self.sync_uid_page(folder, page, false).await {

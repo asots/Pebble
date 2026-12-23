@@ -32,10 +32,11 @@ function remember(id: string, entry: CacheEntry) {
   }
 }
 
-function fetchEntry(id: string, mode: PrivacyMode): Promise<CacheEntry | null> {
+/** `fresh`: do not settle for an answer asked for before now. */
+function fetchEntry(id: string, mode: PrivacyMode, fresh = false): Promise<CacheEntry | null> {
   const key = renderKey(id, mode);
   const pending = inflight.get(key);
-  if (pending) return pending;
+  if (pending && !fresh) return pending;
   const promise = getMessageWithHtml(id, mode)
     .then((result) => {
       if (!result) return null;
@@ -44,7 +45,9 @@ function fetchEntry(id: string, mode: PrivacyMode): Promise<CacheEntry | null> {
       remember(id, entry);
       return entry;
     })
-    .finally(() => inflight.delete(key));
+    .finally(() => {
+      if (inflight.get(key) === promise) inflight.delete(key);
+    });
   inflight.set(key, promise);
   return promise;
 }
@@ -123,7 +126,7 @@ export function useMessageLoader(messageId: string | null, privacyMode: PrivacyM
     const listener = (id: string) => {
       if (id !== messageId) return;
       const mode = privacyModeRef.current;
-      fetchEntry(id, mode).then((entry) => {
+      fetchEntry(id, mode, true).then((entry) => {
         if (cancelled) return;
         if (!entry) {
           cache.delete(id);

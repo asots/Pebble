@@ -3,6 +3,7 @@ import { translateText } from "@/lib/api";
 import { sanitizeHtml } from "@/lib/sanitizeHtml";
 import type { Message, RenderedHtml, TranslateResult } from "@/lib/api";
 import { toastError } from "@/stores/toast.store";
+import { isBodyMissing } from "@/lib/messageBody";
 import { profileLocalStorage } from "@/lib/profileStorage";
 
 // Translation cache: avoids re-translating on toggle or revisit (capped at 20 entries)
@@ -24,7 +25,7 @@ export function useBilingualTranslation(
       setBilingualMode(false);
       return;
     }
-    if (!message || !messageId) return;
+    if (!message || !messageId || isBodyMissing(message)) return;
 
     const uiLang = profileLocalStorage.getItem("pebble-language") || "zh";
     const cacheKey = `${messageId}:${uiLang}`;

@@ -25,6 +25,7 @@ import { useRealtimePreferenceSync } from "./useRealtimePreferenceSync";
 import { useRealtimeSyncTriggers } from "./useRealtimeSyncTriggers";
 import { useNotificationOpenNavigation } from "./useNotificationOpenNavigation";
 import { useCloseToBackground } from "./useCloseToBackground";
+import { useHeaderFirstSync } from "./useHeaderFirstSync";
 import { useTrayI18n } from "./useTrayI18n";
 import { useMailtoOpen } from "./useMailtoOpen";
 import { useAutoUpdateCheck } from "./useAutoUpdateCheck";
@@ -90,6 +91,8 @@ export default function Layout() {
   useEffect(() => scheduleLazyViewPreload(preloadLazyViews), []);
 
   useNetworkStatus();
+  // Before anything that starts a sync worker.
+  useHeaderFirstSync();
   useRealtimePreferenceSync();
   useRealtimeSyncTriggers();
   useNotificationOpenNavigation();

@@ -73,6 +73,7 @@ fn write(uid: usize, folder_id: &str) -> MessageWrite {
             body_text: "lorem ipsum ".repeat(200),
             body_html_raw: String::new(),
             has_attachments: true,
+            body_state: pebble_core::BodyState::Complete,
             is_read: false,
             is_starred: false,
             is_draft: false,
@@ -94,6 +95,7 @@ fn write(uid: usize, folder_id: &str) -> MessageWrite {
             content_id: None,
             is_inline: false,
         }],
+        remote_size: 0,
     }
 }
 

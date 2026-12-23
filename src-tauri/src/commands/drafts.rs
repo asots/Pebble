@@ -469,6 +469,11 @@ fn load_draft_content(state: &AppState, draft_id: &str) -> Result<DraftContent, 
         .get_message(draft_id)?
         .filter(|message| message.is_draft)
         .ok_or_else(|| PebbleError::Validation("Draft not found".into()))?;
+    if !message.body_state.is_complete() {
+        return Err(PebbleError::Validation(
+            "The draft is not downloaded yet; try again after the sync".into(),
+        ));
+    }
     ensure_draft_editable(&state.store, draft_id)?;
     crate::send_controls::ensure_source_draft_available(state, &message.account_id, draft_id)?;
     let attachments = state.store.list_attachments_by_message(draft_id)?;
@@ -664,6 +669,7 @@ fn save_draft_locally(
         body_text: draft.body_text.clone(),
         body_html_raw: draft.body_html.clone().unwrap_or_default(),
         has_attachments: !attachment_records.is_empty(),
+        body_state: pebble_core::BodyState::Complete,
         is_read: true,
         is_starred: false,
         is_draft: true,
@@ -946,6 +952,7 @@ mod tests {
             body_text: "Draft body".to_string(),
             body_html_raw: String::new(),
             has_attachments: false,
+            body_state: pebble_core::BodyState::Complete,
             is_read: true,
             is_starred: false,
             is_draft: true,

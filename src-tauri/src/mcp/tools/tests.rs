@@ -63,6 +63,7 @@ fn put(f: &Fixture, id: &str, account: &str, folder: &str, subject: &str, body: 
         body_text: body.into(),
         body_html_raw: String::new(),
         has_attachments: false,
+        body_state: pebble_core::BodyState::Complete,
         is_read: false,
         is_starred: false,
         is_draft: false,
@@ -507,4 +508,31 @@ fn oversized_drafts_are_refused_before_anything_is_stored() {
         json!({"reply_to_message_id": "w1", "body": "é".repeat(MAX_DRAFT_BODY_CHARS)}),
     );
     assert!(r.ok, "{:?}", r.error);
+}
+
+#[test]
+fn mail_without_its_content_does_not_pass_for_empty() {
+    let f = setup();
+    let mut listed = f.store.get_message("w1").unwrap().unwrap();
+    listed.body_state = pebble_core::BodyState::HeaderOnly;
+    listed.body_text = String::new();
+    listed.snippet = String::new();
+    f.store.hard_delete_messages(&["w1".to_string()]).unwrap();
+    f.store
+        .insert_message(&listed, &["w-in".to_string()])
+        .unwrap();
+    let token = pair(&f, &[("work", "body")]);
+    let found = call(&f, &token, TOOL_SEARCH, json!({"query": "partnership"}))
+        .result
+        .unwrap();
+    let item = &found["results"][0];
+    assert!(item["has_attachments"].is_null(), "{item}");
+    let snippet = item["snippet"].as_str().unwrap();
+    assert!(snippet.contains("Not downloaded yet"), "{item}");
+    let message = call(&f, &token, TOOL_GET_MESSAGE, json!({"message_id": "w1"}))
+        .result
+        .unwrap();
+    assert!(message["attachments"].is_null(), "{message}");
+    let body = message["body"].as_str().unwrap();
+    assert!(body.contains("Not downloaded yet"), "{message}");
 }

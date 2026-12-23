@@ -302,6 +302,13 @@ fn set_keep_running_in_background(state: tauri::State<AppState>, enabled: bool) 
         .store(enabled, std::sync::atomic::Ordering::SeqCst);
 }
 
+#[tauri::command]
+fn set_header_first_sync(state: tauri::State<AppState>, enabled: bool) {
+    state
+        .header_first_sync
+        .store(enabled, std::sync::atomic::Ordering::SeqCst);
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn should_prefer_wayland(
     wayland_display: Option<&std::ffi::OsStr>,
@@ -796,6 +803,7 @@ pub fn run() {
             set_tray_menu_labels,
             take_pending_mailto_urls,
             set_keep_running_in_background,
+            set_header_first_sync,
             profile::get_profile_storage_namespace,
             startup::get_startup_status,
             commands::autostart::get_autostart_enabled,
@@ -865,6 +873,7 @@ pub fn run() {
             commands::sync_cmd::update_account_sync_range,
             commands::sync_cmd::trigger_sync,
             commands::sync_cmd::stop_sync,
+            commands::sync_cmd::fetch_message_body,
             commands::sync_cmd::set_realtime_preference,
             commands::kanban::move_to_kanban,
             commands::kanban::list_kanban_cards,

@@ -15,8 +15,9 @@ mod v26;
 mod v27;
 mod v28;
 mod v29;
+mod v30;
 
-pub(crate) const CURRENT_VERSION: u32 = 29;
+pub(crate) const CURRENT_VERSION: u32 = 30;
 /// How many pre-migration backups to keep next to the database file.
 const MIGRATION_BACKUPS_TO_KEEP: usize = 2;
 // Keep in sync with src/lib/accountColors.ts and src-tauri/src/account_colors.rs
@@ -515,6 +516,12 @@ fn run_migrations_reporting(
     if version < 29 && target >= 29 {
         v29::apply_v29(conn)?;
         step(29);
+    }
+
+    // V30: messages listed from their headers before the body is downloaded.
+    if version < 30 && target >= 30 {
+        v30::apply_v30(conn)?;
+        step(30);
     }
 
     Ok(())
